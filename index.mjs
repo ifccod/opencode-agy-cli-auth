@@ -95,6 +95,7 @@ const STDERR_TAIL = 32 * 1024
 const CONTROL_LINE_LIMIT = 16 * 1024 * 1024
 const ACP_LINE_LIMIT = 64 * 1024 * 1024
 const LOG_TAIL_BYTES = 256 * 1024
+const LOG_CURSOR_TAIL_BYTES = 64
 const NPM_ANTHROPIC = "@ai-sdk/anthropic"
 const PING_INTERVAL_MS = 15_000
 // agy commits a model call to its conversation store just after the call ends.
@@ -137,6 +138,7 @@ const QUOTA_CORES = [QUOTA_CORE, THIRD_PARTY_CORE]
 const QUOTA_MARKERS = QUOTA_CORES.map((core) => "\n" + core)
 const quotaReached = (detail) => /\b(?:individual|third-party) quota reached\b/i.test(detail || "")
 const QUOTA_DETAIL_RE = /QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|code 429\b/i
+const QUOTA_RESET_RE = /Resets in [0-9hms]+|Your quota will reset after [0-9hms]+/i
 const CREDITS_CORE = AGENT_ERROR_CORES[2]
 const VERIFY_CORE = AGENT_ERROR_CORES[5]
 const DISABLED_CORE = AGENT_ERROR_CORES[6]
@@ -208,7 +210,7 @@ const CAP_RETRIES_CORE = "Retries remaining: "
 const CAP_RETRIES_LINE = /^Retries remaining: ?\d+\.?$/
 // agy's lines as they start a reply or a line, with no newline before them:
 // a chunk that ends on the start of one is held (plugins#1454).
-const LINE_CORES = [...AGENT_ERROR_CORES, ...QUOTA_CORES, BUSY_CORE, ATTEMPT_CORE, RETRY_CORE, NOTICE_CORE]
+const LINE_CORES = [...AGENT_ERROR_CORES, BUSY_CORE, ATTEMPT_CORE, RETRY_CORE, NOTICE_CORE]
 const HOLD_MAX = Math.max(
   ...AGENT_ERROR_MARKERS.map((marker) => marker.length), CAP_MARKER.length, CAP_TAIL_CORE.length, ...QUOTA_MARKERS.map((marker) => marker.length), BUSY_MARKER.length,
 ) - 1
@@ -698,6 +700,17 @@ const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"]
 const MODEL_CATALOG_TTL_MS = 5 * 60 * 1000
 const MODEL_CATALOG_FAST_WAIT_MS = 500
 const MODEL_CATALOG_RETRY_MS = 5_000
+// How long what agy acp offered is believed: Google can swap the offered
+// model ids server-side, and a learned offer then filters the catalog to
+// models ACP no longer offers while hiding the ones it does (2026-11-27:
+// the gateway listed claude-4-6 / gemini-3.1-flash-image and omitted
+// gemini-4-neon/carbon/argon and claude-5-5 for hours). Past this, the
+// offer is stale and asked again. 60 minutes: the offer changes rarely,
+// and a probe is a fresh agy acp spawn per account, so re-probing on the
+// catalog's 5-minute cadence would spawn far more often than the job
+// needs. A re-probe triggered by a request for a model the offer doesn't
+// list is a possible follow-up, not done here.
+const OFFERED_TTL_MS = 60 * 60 * 1000
 
 // What is learnt of the models is each account's own (#1229): accounts on
 // different plans list and are offered different models, so one account's
@@ -735,6 +748,7 @@ function ms() {
       acpOfferedKey: "",
       acpTier: null,
       offeredStale: false,
+      offeredAt: 0,
       offeredProbePromise: null,
       offeredProbeAt: null,
       offeredGen: 0,
@@ -759,6 +773,7 @@ function noteOfferedModels(configOptions, models) {
   const offered = offeredModelsOf(configOptions, models)
   if (!offered.length) return
   ms().offeredStale = false
+  ms().offeredAt = Date.now()
   const names = new Map(offered.map(model => [model.id, typeof model.name === "string" && model.name ? model.name : model.id]))
   const key = [...names.keys()].sort().join("\n")
   if (key === ms().acpOfferedKey) return
@@ -795,6 +810,7 @@ function forgetOffered() {
   ms().acpOfferedKey = ""
   ms().acpTier = null
   ms().offeredStale = false
+  ms().offeredAt = 0
   ms().offeredProbePromise = null
   ms().offeredProbeAt = null
   ms().offeredGen++
@@ -880,6 +896,10 @@ async function probeOfferedModels(agyPath) {
 }
 
 function probeOfferedOnce(agyPath) {
+  // A learned offer is never believed for good: past the TTL it is stale,
+  // so the early return below no longer holds it back and agy acp is
+  // asked again. The 60s retry gate still bounds how often a probe starts.
+  if (ms().acpOfferedModels && ms().offeredAt && Date.now() - ms().offeredAt >= OFFERED_TTL_MS) ms().offeredStale = true
   if ((ms().acpOfferedModels && !ms().offeredStale) || ms().offeredProbePromise) return ms().offeredProbePromise
   const now = Date.now()
   if (ms().offeredProbeAt !== null && now - ms().offeredProbeAt < OFFERED_PROBE_RETRY_MS) return null
@@ -906,9 +926,10 @@ const SEARCH_AGENT_FILES = {
 }
 
 class SearchStatusError extends Error {
-  constructor(status, message) {
+  constructor(status, message, retryAfter) {
     super(message)
     this.status = status
+    if (retryAfter) this.retryAfter = retryAfter
   }
 }
 
@@ -1044,11 +1065,13 @@ async function searchAsAccount(query, count, email, abort) {
     child.stderr?.on?.("data", (d) => { stderr = (stderr + d).slice(-2000) })
     let sessionId = null
     let searched = null
+    let said = ""
     const found = new Promise((resolve) => { searched = resolve })
     conn = new AcpConnection(child, {
       onNotification: (method, params) => {
         const u = params?.update
         if (method !== "session/update" || params?.sessionId !== sessionId || !u) return
+        if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") said += u.content.text
         if (u.sessionUpdate !== "tool_call" && u.sessionUpdate !== "tool_call_update") return
         if (u.name === "search_web" && (u.status === "completed" || u.status === "failed")) searched(u.status)
       },
@@ -1106,6 +1129,15 @@ async function searchAsAccount(query, count, email, abort) {
       // none of its lines read as one (plugins#1675)
       const pages = output ? pagesOfSearchWeb(output, count) : []
       if (!pages.length) {
+        // agy ended the turn on its account's own refusal instead of
+        // searching: said with its status, so magpie rests this account and
+        // asks the next one, as it does a key. Only agy's notice, a line of
+        // its own that starts with "⚠ " and ends the reply, is read: the
+        // model's own answer about an error is not one
+        const last = said.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1)
+        const notice = last?.startsWith("⚠ ") ? last : null
+        const refused = how === "ended" && !output && notice ? classifyAgyFailure(notice) : null
+        if (refused) throw new SearchStatusError(refused.status, refused.message, resetSeconds(notice))
         const why = how === "failed" ? "agy's search_web failed"
           : how === "completed" || output ? "agy's search_web found no sources"
           : "agy didn't search the web"
@@ -1120,6 +1152,14 @@ async function searchAsAccount(query, count, email, abort) {
     if (child) killQuietly(child)
     if (workspace) fs.promises.rm(workspace, { recursive: true, force: true }).catch(() => {})
   }
+}
+
+// resetSeconds is the time agy's quota notice says the quota is back
+// ("Resets in 1h18m40s"), in seconds, as magpie reads a retryAfter
+function resetSeconds(notice) {
+  const m = /Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/.exec(notice)
+  const seconds = m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0
+  return seconds ? String(seconds) : undefined
 }
 
 function catalogOf(entry) {
@@ -1161,7 +1201,10 @@ function orchestratorRefusal(id) {
 }
 
 function buildModelCatalog(list) {
-  list = list.filter(model => !isOrchestrator(model))
+  // gemini-3.1-flash-image is image-only (README, image.mjs): it is
+  // exposed separately for the image path (models() adds imageModelEntry),
+  // so a stale listing or offer must not put it in the chat catalog.
+  list = list.filter(model => !isOrchestrator(model) && model.id !== IMAGE_MODEL_ID && modelFamilyId(model) !== IMAGE_MODEL_ID)
   const rawIds = new Set(list.map(model => model.id))
   const families = new Map()
   for (const model of list) {
@@ -2230,20 +2273,29 @@ class Turn {
 
   // Where in text the part withheld for now starts: text.length when none is.
   heldFrom(text) {
+    this.heldQuota = false
     if (this.openBanner >= 0) return this.openBanner
     for (const core of AGENT_ERROR_CORES) {
       const marker = text.lastIndexOf(core)
       if (marker >= 0 && !text.slice(marker + core.length).trim()) return this.lineFrom(text, marker)
     }
-    const quota = Math.max(this.quotaEnding(text), this.quotaEnding(text, BUSY_CORE))
-    if (quota >= 0) return quota
+    const quota = this.quotaEnding(text)
+    const ending = Math.max(quota, this.quotaEnding(text, BUSY_CORE))
+    if (ending >= 0) {
+      this.heldQuota = ending === quota
+      return ending
+    }
     for (let keep = Math.min(text.length, HOLD_MAX); keep > 0; keep--) {
-      const tail = text.slice(-keep)
-      if (AGENT_ERROR_MARKERS.some((marker) => marker.startsWith(tail)) || QUOTA_MARKERS.some((marker) => marker.startsWith(tail)) ||
+      const at = text.length - keep
+      const tail = text.slice(at)
+      const startsLine = this.startsLine(text, at)
+      this.heldQuota = QUOTA_MARKERS.some((marker) => marker.startsWith(tail)) ||
+        (startsLine && QUOTA_CORES.some((core) => core.startsWith(tail)))
+      if (this.heldQuota || AGENT_ERROR_MARKERS.some((marker) => marker.startsWith(tail)) ||
         BUSY_MARKER.startsWith(tail) || (keep > 1 && (RETRY_MARKER.startsWith(tail) || ATTEMPT_MARKER.startsWith(tail) ||
           NOTICE_MARKER.startsWith(tail) || CAP_MARKER.startsWith(tail))) ||
-        (this.startsLine(text, text.length - keep) && LINE_CORES.some((core) => core.startsWith(tail)))) {
-        return text.length - keep
+        (startsLine && LINE_CORES.some((core) => core.startsWith(tail)))) {
+        return at
       }
     }
     return text.length
@@ -3021,6 +3073,7 @@ class Proc {
       for (const cmd of params.update.availableCommands) {
         if (typeof cmd?.name === "string" && cmd.name) this.slashCommands.add(cmd.name)
       }
+      this.turn?.logWatch?.onUpdate()
       return
     }
     if (params?.sessionId !== this.sessionId) return
@@ -3028,6 +3081,7 @@ class Proc {
       this.configOptions = params.update.configOptions
       this.currentSelectionKey = null
       inAccount(this.home, () => noteOfferedModels(this.configOptions))
+      this.turn?.logWatch?.onUpdate()
       return
     }
     // a seed's prompt is history: whatever agy says to it goes nowhere
@@ -3064,6 +3118,7 @@ class Proc {
         turn.push({ type: "thinking", text })
       }
     }
+    turn.logWatch?.onUpdate()
   }
 
   estimatePromptTokens(body) {
@@ -3100,7 +3155,8 @@ class Proc {
     this.hasSentFirstTurn = true
     try {
       for (const parts of seeds) {
-        if (turn.cancelRequested || this.dead || this.stopping) return false
+        await turn.logWatch.beginPrompt()
+        if (turn.done || turn.cancelRequested || this.dead || this.stopping) return false
         turn.arm()
         this.sessionPrompts++
         let ended = false
@@ -3247,8 +3303,10 @@ class Proc {
   }
 
   async #runTurn(turn, content, model, selection, seeds = []) {
+    let logWatch
     try {
       turn.arm()
+      logWatch = turn.logWatch = this.#watchTurnLog(turn)
       if (model) await this.#setModel(model, selection)
       if (seeds.length) {
         let seeded = false
@@ -3257,7 +3315,9 @@ class Proc {
         } finally {
           // a session holding part of the history is never continued
           if (!seeded) this.historyInvalid = true
+          await logWatch.flush()
         }
+        if (turn.done) return
         if (!seeded) {
           turn.complete({ stopReason: "cancelled" })
           return
@@ -3276,7 +3336,8 @@ class Proc {
       let usage = null
       let lateCalls = null
       for (;;) {
-        turn.logOffset = await fileSize(this.logPath)
+        turn.logOffset = await logWatch.beginPrompt()
+        if (turn.done) return
         // A cancel that arrived before the prompt would be ignored by agy.
         if (turn.cancelRequested) {
           if (this.hasSentFirstTurn) this.unsentPrompt = promptParts
@@ -3297,23 +3358,25 @@ class Proc {
         turn.promptInFlight = true
         this.sessionPrompts++
         if (turn.promptSentAt == null) turn.promptSentAt = Date.now()
-        let result
+        let result, respondedAt
         const retryWatch = this.#watchRetries(turn)
         try {
           result = await this.conn.request("session/prompt", {
             sessionId: this.sessionId,
             prompt: promptParts.length ? promptParts : [{ type: "text", text: "" }],
           })
+          respondedAt = Date.now()
         } finally {
           turn.promptInFlight = false
           clearInterval(retryWatch)
+          await logWatch.flush()
         }
+        if (turn.done) return
         if (promptNumber === 1) {
           // how long agy took to answer, beside the session row's start-up steps
-          const now = Date.now()
           logSessionEvent(this, this.sessionReason ?? null, {
             ttft_ms: turn.firstOutputAt != null ? turn.firstOutputAt - turn.promptSentAt : null,
-            prompt_ms: now - turn.promptSentAt,
+            prompt_ms: respondedAt - turn.promptSentAt,
           }, "prompt")
         }
         usage = turn.recordPromptUsage(promptNumber, result?.usage)
@@ -3348,6 +3411,7 @@ class Proc {
             "; send the request again, or try another model")
         }
         if (!late.length) {
+          await logWatch.close()
           turn.complete({ ...(result ?? {}), usage })
           return
         }
@@ -3369,6 +3433,7 @@ class Proc {
         // the conversation's opening failed: its retry is that opening again,
         // not a new conversation (#1563)
         this.failedOpening = !turn.baseHistory.length
+        await logWatch?.close()
         turn.fail(error)
         return
       }
@@ -3377,6 +3442,7 @@ class Proc {
       await this.stop().catch(() => {})
     } finally {
       clearTimeout(turn.timer)
+      if (logWatch) await logWatch.close()
       this.lastUsed = Date.now()
       turn.settle()
       if (turn.cancelRequested) this.finalizeTurn(turn)
@@ -3481,7 +3547,7 @@ class Proc {
       if (reading || turn.done) return
       reading = true
       try {
-        const read = await logLines(this.logPath, from)
+        const read = await retryLogLines(this.logPath, from)
         from = read.next
         const details = agentErrorsIn(read.text)
         const refused = details.find((detail) => refused429(detail))
@@ -3496,6 +3562,93 @@ class Proc {
     }, CAPACITY_POLL_MS)
     timer.unref?.()
     return timer
+  }
+
+  #watchTurnLog(turn) {
+    const counts = { sir_flash_lite_calls: 0, severe_internal_risks_agy_calls: 0, rate_limit_fallbacks: 0, other_fallbacks: 0 }
+    const { sessionId, convKey, sessionReason, logPath } = this
+    let cursor, reading, closing, precheckRateLimit, fallback
+    const checkFallback = (allowPartial) => {
+      if (!fallback || closing || this.turn !== turn || turn.done || turn.cancelRequested) return
+      if (process.env.AGY_BRIDGE_PRECHECK_CANCEL === "0") return
+      // Let ACP confirm a held quota ending so the existing error can carry its reset.
+      const quota = turn.quotaEnding(turn.heldText)
+      if (quota >= 0 && QUOTA_RESET_RE.test(turn.heldText.slice(quota))) return
+      // An incomplete ending gets until the next update or the prompt response.
+      // shortcut: the fallback waits for one more ACP update only, so a quota notice split into three or more chunks may lose its reset time; wait until the held text resolves if agy is seen splitting it that way
+      if (allowPartial && turn.heldText && turn.heldQuota) return
+      if (turn.promptInFlight || this.seeding) this.conn.notify("session/cancel", { sessionId })
+      const reset = /(?:quota will reset after|resets in) ((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i.exec(fallback)?.[1]
+      const message = `agy bridge: Antigravity safety pre-check was rate limited (code 429)${reset ? `. Your quota will reset after ${reset}.` : ""}`
+      this.fail(new AgentTurnError(message, "rate_limit_error")).catch(() => {})
+    }
+    const scan = async () => {
+      if (!cursor) return
+      for await (const text of logLines(logPath, cursor)) {
+        for (const line of text.split("\n")) {
+          const prefix = /^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d{6} +\d+ [^\s\]]+:\d+\] /.exec(line)
+          if (!prefix) continue
+          const message = line.slice(prefix[0].length)
+          const call = /^LLM Monitor (sir_flash_lite|severe_internal_risks_agy): Calling LLM(?:\s|$)/.exec(message)
+          if (call) counts[`${call[1]}_calls`]++
+          if (message.startsWith("Monitor sir_flash_lite FINISHED:")) {
+            const reason = /\breason="(Failed:.*)"\s*$/.exec(message)?.[1]
+            precheckRateLimit = reason && /\b(?:code 429|RESOURCE_EXHAUSTED)\b/i.test(reason) ? reason : null
+          }
+          // shortcut: interleaved FINISHED and fallback lines from parallel tools can pair incorrectly, correlate by tool call if real logs show that interleaving
+          if (/(?:^|: )parent sir_flash_lite failed(?:, running it anyway)?\s*$/.test(message)) {
+            if (precheckRateLimit) {
+              counts.rate_limit_fallbacks++
+              fallback = precheckRateLimit
+              precheckRateLimit = null
+            } else {
+              counts.other_fallbacks++
+            }
+          }
+        }
+      }
+      checkFallback(turn.promptInFlight)
+    }
+    const read = (fn) => {
+      reading = fn().finally(() => { reading = null })
+      return reading
+    }
+    const timer = setInterval(() => {
+      if (cursor && !reading && !turn.done) read(scan)
+    }, CAPACITY_POLL_MS)
+    timer.unref?.()
+    return {
+      async beginPrompt() {
+        await reading
+        if (closing || turn.done) return 0
+        return read(async () => {
+          await scan()
+          if (closing || turn.done) return 0
+          const next = await logCursor(logPath)
+          if (closing || turn.done) return 0
+          cursor = next
+          precheckRateLimit = fallback = null
+          return cursor.offset
+        })
+      },
+      onUpdate() {
+        checkFallback(false)
+      },
+      async flush() {
+        await reading
+        if (!closing) await read(scan)
+      },
+      close: () => closing ??= (async () => {
+        clearInterval(timer)
+        await reading
+        await scan()
+        if (Object.values(counts).some(Boolean)) {
+          logSessionEvent({ convKey }, sessionReason ?? null, {
+            account_id: this.home ? path.basename(this.home) : "agy", session_id: sessionId, ...counts,
+          }, "safety_monitors")
+        }
+      })(),
+    }
   }
 
   capacityTurn(turn, detail) {
@@ -3872,6 +4025,7 @@ class Proc {
   }
 
   async #stop() {
+    const logWatch = this.turn?.logWatch
     if (this.turn && this.sessionId && !this.keepsParkedStep(this.turn) && !this.rebaseParked) unparkSession(this.convKey, this.sessionId)
     this.stopping = true
     this.turn?.fail(new Error("stopped"))
@@ -3907,6 +4061,7 @@ class Proc {
       }
     }
     this.child = null
+    if (logWatch) await logWatch.close()
     // A resumed session's agy starts again in this folder; never remove it
     // from under one that already has.
     if (this.workspace && this.rebaseParked) {
@@ -4045,8 +4200,24 @@ function addUsage(total, usage) {
   return out
 }
 
-async function fileSize(file) {
-  try { return (await fs.promises.stat(file)).size } catch { return 0 }
+async function logCursor(file) {
+  const cursor = { offset: 0, dev: undefined, ino: undefined, partial: [], tail: Buffer.alloc(0), discard: false }
+  try {
+    const handle = await fs.promises.open(file, "r")
+    try {
+      const { size, dev, ino } = await handle.stat()
+      Object.assign(cursor, { offset: size, dev, ino })
+      if (size) {
+        const tail = Buffer.alloc(Math.min(size, LOG_CURSOR_TAIL_BYTES))
+        const { bytesRead } = await handle.read(tail, 0, tail.length, size - tail.length)
+        if (bytesRead === tail.length) cursor.tail = tail
+        cursor.discard = tail[tail.length - 1] !== 0x0a
+      }
+    } finally {
+      await handle.close()
+    }
+  } catch {}
+  return cursor
 }
 
 // What agy logged since offset, its last LOG_TAIL_BYTES at most.
@@ -4069,7 +4240,7 @@ async function logTail(file, offset) {
 
 // The whole lines agy logged from offset (its last LOG_TAIL_BYTES at most),
 // and the offset after them: a line still being written is read next time.
-async function logLines(file, offset) {
+async function retryLogLines(file, offset) {
   try {
     if ((await fs.promises.stat(file)).size <= offset) return { text: "", next: offset }
     const handle = await fs.promises.open(file, "r")
@@ -4087,6 +4258,59 @@ async function logLines(file, offset) {
   } catch {
     return { text: "", next: offset }
   }
+}
+
+// Read new bytes with a short overlap to detect a truncate that already regrew.
+async function* logLines(file, cursor) {
+  try {
+    const stat = await fs.promises.stat(file)
+    // shortcut: a same-inode rewrite back to exactly the old size is not noticed until the file grows; revisit if agy ever rewrites its --log-file in place mid-session
+    if (stat.size === cursor.offset && stat.dev === cursor.dev && stat.ino === cursor.ino) return
+    const handle = await fs.promises.open(file, "r")
+    try {
+      const { size, dev, ino } = await handle.stat()
+      if (dev !== cursor.dev || ino !== cursor.ino || size < cursor.offset) {
+        Object.assign(cursor, { offset: 0, dev, ino, partial: [], tail: Buffer.alloc(0), discard: false })
+      }
+      let overlap = cursor.tail.length
+      while (cursor.offset < size) {
+        const start = cursor.offset - overlap
+        const buffer = Buffer.allocUnsafe(Math.min(size - start, 64 * 1024))
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, start)
+        const bytes = buffer.subarray(0, bytesRead)
+        // shortcut: a same-inode rewrite that regrows past the old offset within one poll and repeats the same 64 bytes there is read as a continuation, so that turn is not stopped early (it behaves as before this check); revisit if agy ever rewrites its --log-file in place mid-session
+        if (overlap && !bytes.subarray(0, overlap).equals(cursor.tail)) {
+          Object.assign(cursor, { offset: 0, partial: [], tail: Buffer.alloc(0), discard: false })
+          overlap = 0
+          continue
+        }
+        if (bytesRead <= overlap) break
+        let chunk = bytes.subarray(overlap)
+        overlap = 0
+        cursor.offset += chunk.length
+        cursor.tail = bytesRead >= LOG_CURSOR_TAIL_BYTES
+          ? Buffer.from(bytes.subarray(-LOG_CURSOR_TAIL_BYTES))
+          : Buffer.concat([cursor.tail.subarray(chunk.length - LOG_CURSOR_TAIL_BYTES), chunk])
+        if (cursor.discard) {
+          const first = chunk.indexOf(0x0a)
+          if (first < 0) continue
+          chunk = chunk.subarray(first + 1)
+          cursor.discard = false
+        }
+        const last = chunk.lastIndexOf(0x0a)
+        if (last < 0) {
+          cursor.partial.push(chunk)
+          continue
+        }
+        const lines = chunk.subarray(0, last + 1)
+        const text = (cursor.partial.length ? Buffer.concat([...cursor.partial, lines]) : lines).toString("utf8")
+        cursor.partial = last + 1 < chunk.length ? [chunk.subarray(last + 1)] : []
+        yield text
+      }
+    } finally {
+      await handle.close()
+    }
+  } catch {}
 }
 
 // The upstream errors in text, agy's log, in the order agy logged them
@@ -5056,16 +5280,18 @@ function logBridgeEvent(proc, turn, action, reason, meta = {}, extra = {}) {
   try { process.stderr.write("[agy-bridge] " + JSON.stringify(row) + "\n") } catch {}
 }
 
-// One row per new agy session, on a budget of its own so it never crowds out
-// the tool-state rows above.
+// Session diagnostics have their own budget. Safety monitor counts are per turn.
 let sessionWindowStart = 0
 let sessionWindowCount = 0
 
 function logSessionEvent(proc, reason, extra, action = "session_new") {
   if (process.env.AGY_BRIDGE_EVENTS === "0") return
   const now = Date.now()
-  if (now - sessionWindowStart >= EVENT_WINDOW_MS) { sessionWindowStart = now; sessionWindowCount = 0 }
-  if (sessionWindowCount++ >= EVENT_MAX_PER_WINDOW) return
+  // Exempt the one row per turn with monitor activity so we count background review calls missing from agy's usage records.
+  if (action !== "safety_monitors") {
+    if (now - sessionWindowStart >= EVENT_WINDOW_MS) { sessionWindowStart = now; sessionWindowCount = 0 }
+    if (sessionWindowCount++ >= EVENT_MAX_PER_WINDOW) return
+  }
   const row = { event: "agy_bridge_session", host_epoch: HOST_EPOCH, ts: now,
     conv: proc?.convKey ? digest(proc.convKey).slice(0, 12) : null, action, reason, ...extra }
   try { process.stderr.write("[agy-bridge] " + JSON.stringify(row) + "\n") } catch {}
@@ -10690,7 +10916,7 @@ function classifyAgyFailure(detail) {
       quotaReached(l) ||
       /You have exhausted your capacity/i.test(l),
     )
-    const resetMatch = /Resets in [0-9hms]+|Your quota will reset after [0-9hms]+/i.exec(text)?.[0]
+    const resetMatch = QUOTA_RESET_RE.exec(text)?.[0]
     const msg = line
       ? `agy bridge: Antigravity quota reached: ${line}`
       : resetMatch
