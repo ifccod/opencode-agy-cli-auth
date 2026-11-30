@@ -87,7 +87,10 @@ test("a video sent as an image block, inline or by link, goes to agy as a file f
       assert.equal((await readSse(await ask({ type: "image", source: { type: "base64", media_type: "video/mp4", data: mp4.toString("base64") } }, "inline"))).error, null)
       assert.equal((await readSse(await ask({ type: "image", source: { type: "url", url } }, "link"))).error, null)
       assert.equal((await readSse(await ask({ type: "video", source: { type: "url", url } }, "link-video"))).error, null)
-      assert.equal(files.length, 3, "each prompt names a staged file")
+      // labelled an image, the bytes a video (a client that sends every attachment as image_url)
+      assert.equal((await readSse(await ask({ type: "image", source: { type: "base64", media_type: "image/png", data: mp4.toString("base64") } }, "mislabelled"))).error, null)
+      assert.equal((await readSse(await ask({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${mp4.toString("base64")}` } }, "mislabelled-url"))).error, null)
+      assert.equal(files.length, 5, "each prompt names a staged file")
       for (const file of files) {
         assert.equal(path.basename(path.dirname(file)), "attachments")
         assert.deepEqual(fs.readFileSync(file), mp4)
