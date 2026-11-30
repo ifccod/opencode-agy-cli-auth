@@ -378,17 +378,23 @@ function blockUrl(block) {
   return null
 }
 
+// The video type base64 data's first bytes say, or null. Clients that send every
+// attachment as image_url label a video image/png or image/jpeg.
+const sniffVideoData = (data) => sniffVideo(Buffer.from(data.slice(0, 16), "base64"))
+
 // A block with a video, a data: URL or an http(s) link, as upstream's base64
 // image or video block; null for anything else (left for upstream to judge).
 async function videoBlock(block) {
   const source = block?.source
-  if (block?.type === "image" && source?.type === "base64" && typeof source.data === "string" && /^video\//i.test(source.media_type || "")) {
-    return { type: "video", source }
+  if (block?.type === "image" && source?.type === "base64" && typeof source.data === "string") {
+    const sniffed = sniffVideoData(source.data)
+    if (sniffed) return { type: "video", source: { ...source, media_type: sniffed } }
+    if (/^video\//i.test(source.media_type || "")) return { type: "video", source }
   }
   const url = blockUrl(block)
   if (typeof url !== "string") return null
   const data = /^data:([\w.+-]+\/[\w.+-]+)(?:;[^,]*)?;base64,(.*)$/is.exec(url)
-  if (data) return asBlock(data[1].toLowerCase(), data[2])
+  if (data) return asBlock(sniffVideoData(data[2]) || data[1].toLowerCase(), data[2])
   if (!/^https?:/i.test(url)) return null
   const got = await urlVideo(url)
   return got && asBlock(got.type, got.bytes.toString("base64"))

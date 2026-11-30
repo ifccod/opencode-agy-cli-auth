@@ -29,7 +29,7 @@ agy 的 ACP 不收视频（image 块报 `unsupported mimeType`，resource blob �
 补丁只在这之前做转换：
 
 1. 客户端把视频当作图片发过来。OpenAI 协议写 `image_url`，值可以是 `data:video/mp4;base64,…`，也可以是 http(s) 链接。Magpie 会原样转成 `image` 块交给插件。
-2. base64 的直接改成 `video` 块。链接先下载（只认识别得出的视频，或 `Content-Type: video/*`），缓存在 `~/.local/state/magpie-agy-bridge/media/<sha256(链接)>`，同一个链接在后面的历史里再出现时读缓存，一小时没用的缓存在下次下载时清掉。
+2. base64 的直接改成 `video` 块。是不是视频看文件头，不看声明的类型：有的客户端把所有附件都写成 `image_url`，视频也标成 `image/png`、`image/jpeg`。链接先下载（只认识别得出的视频，或 `Content-Type: video/*`），缓存在 `~/.local/state/magpie-agy-bridge/media/<sha256(链接)>`，同一个链接在后面的历史里再出现时读缓存，一小时没用的缓存在下次下载时清掉。
 3. 之后由上游写文件、开 `view_file`、拒绝非 Gemini 模型。
 
 ## 用法
