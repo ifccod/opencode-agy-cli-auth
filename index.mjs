@@ -259,13 +259,15 @@ const systemAppend = () => /^(?:1|true|on|yes)$/i.test(process.env.AGY_BRIDGE_SY
 const FORWARD_THINKING = process.env.AGY_BRIDGE_THINKING !== "0"
 
 // Video (local patch). Upstream (0.1.155) stages a video or audio block with
-// base64 data for agy's view_file and refuses one by URL. OpenAI clients send
-// a video as image_url (a data:video/… URL or an http(s) link), which magpie
-// passes on as an image block. videoizeBody turns those, and a video block by
-// URL, into upstream's base64 video block. AGY_BRIDGE_VIDEO=0 turns it off.
+// base64 data for agy's view_file, and refuses an image or video by URL (agy
+// takes images only inline). OpenAI clients send a video as image_url (a
+// data:video/… URL or an http(s) link), and images by link; magpie passes them
+// on as an image block, or, from some /v1/responses shapes, as the raw
+// image_url / input_image part. videoizeBody downloads links and turns all of
+// these into upstream's base64 image or video block. AGY_BRIDGE_VIDEO=0 turns it off.
 const videoOn = () => !/^(?:0|false|off|no)$/i.test(process.env.AGY_BRIDGE_VIDEO || "")
 const VIDEO_MAX_BYTES = 100 * 1024 * 1024 // agy's file reading refuses larger files
-const videoUrlTypes = new Map() // url -> video mime, or "" when it isn't a video
+const videoUrlTypes = new Map() // url -> image or video mime, or "" when it is neither
 
 // Downloaded videos, kept so a history that sends the same link every turn
 // fetches it once.
@@ -303,12 +305,12 @@ async function fetchVideo(url) {
   let target = url
   for (let hop = 0; hop < 4; hop++) {
     const u = new URL(target)
-    if (u.protocol !== "http:" && u.protocol !== "https:") throw new UnsupportedContent("a video URL other than http(s)")
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new UnsupportedContent("an image or video URL other than http(s)")
     const host = u.hostname.replace(/^\[|\]$/g, "")
     const addresses = net.isIP(host) ? [host] : (await dns.promises.lookup(host, { all: true })).map((a) => a.address)
     // ponytail: checks the resolved addresses, then fetches by name: DNS rebinding in between is not covered; pin the address if untrusted keys reach this gateway
     if (process.env.AGY_BRIDGE_VIDEO_PRIVATE !== "1" && addresses.some(privateAddress)) {
-      throw new UnsupportedContent("a video URL on a private or local address")
+      throw new UnsupportedContent("an image or video URL on a private or local address")
     }
     const res = await fetch(target, { redirect: "manual", signal: AbortSignal.timeout(120_000) })
     const location = res.headers.get("location")
@@ -316,7 +318,7 @@ async function fetchVideo(url) {
       target = new URL(location, target).href
       continue
     }
-    if (!res.ok) throw new UnsupportedContent(`a video URL that answered HTTP ${res.status}`)
+    if (!res.ok) throw new UnsupportedContent(`an image or video URL that answered HTTP ${res.status}`)
     if (Number(res.headers.get("content-length")) > VIDEO_MAX_BYTES) throw new UnsupportedContent("a video over 100 MB")
     const chunks = []
     let size = 0
@@ -327,12 +329,12 @@ async function fetchVideo(url) {
     }
     const bytes = Buffer.concat(chunks)
     const header = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
-    return { bytes, type: sniffVideo(bytes) || (header.startsWith("video/") ? header : "") }
+    return { bytes, type: sniffVideo(bytes) || imageTypeOf(bytes) || (header.startsWith("video/") ? header : "") }
   }
-  throw new UnsupportedContent("a video URL with more than 3 redirects")
+  throw new UnsupportedContent("an image or video URL with more than 3 redirects")
 }
 
-// The video at a link, from mediaDir() when fetched before; null when it isn't one.
+// The image or video at a link, from mediaDir() when fetched before; null when it is neither.
 async function urlVideo(url) {
   const file = path.join(mediaDir(), digest(url))
   const known = videoUrlTypes.get(url)
@@ -360,18 +362,34 @@ async function urlVideo(url) {
   return got
 }
 
-// An image block that is a video, or a video block by link, as upstream's
-// base64 video block; null for anything else.
+// as upstream's base64 block: a video, or one of the four images agy takes
+const asBlock = (type, data) => ({ type: type.startsWith("video/") ? "video" : "image", source: { type: "base64", media_type: type, data } })
+
+// The link a block carries: an image or video block's url source, or the raw
+// OpenAI image_url / input_image part (url as a string or { url }).
+function blockUrl(block) {
+  if ((block?.type === "image" || block?.type === "video") && block.source?.type === "url") return block.source.url
+  if (block?.type === "image_url" || block?.type === "input_image") {
+    const v = block.image_url
+    return typeof v === "string" ? v : v?.url
+  }
+  return null
+}
+
+// A block with a video, a data: URL or an http(s) link, as upstream's base64
+// image or video block; null for anything else (left for upstream to judge).
 async function videoBlock(block) {
   const source = block?.source
   if (block?.type === "image" && source?.type === "base64" && typeof source.data === "string" && /^video\//i.test(source.media_type || "")) {
     return { type: "video", source }
   }
-  if ((block?.type === "image" || block?.type === "video") && source?.type === "url" && /^https?:/i.test(source.url || "")) {
-    const got = await urlVideo(source.url)
-    return got && { type: "video", source: { type: "base64", media_type: got.type, data: got.bytes.toString("base64") } }
-  }
-  return null
+  const url = blockUrl(block)
+  if (typeof url !== "string") return null
+  const data = /^data:([\w.+-]+\/[\w.+-]+)(?:;[^,]*)?;base64,(.*)$/is.exec(url)
+  if (data) return asBlock(data[1].toLowerCase(), data[2])
+  if (!/^https?:/i.test(url)) return null
+  const got = await urlVideo(url)
+  return got && asBlock(got.type, got.bytes.toString("base64"))
 }
 
 async function videoizeBody(body) {
