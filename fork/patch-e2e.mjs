@@ -133,6 +133,19 @@ test("an image by link or as a raw image_url part goes to agy as inline base64",
   }
 })
 
+// Chat routing (local patch): no openai-compatible model in the chat catalog,
+// so magpie routes effort-suffixed ids as Messages; AGY_BRIDGE_IMAGE_MODEL=1 lists it.
+test("the image model stays out of provider.models unless AGY_BRIDGE_IMAGE_MODEL=1", async () => {
+  await withKit(async (kit) => {
+    const models = await kit.models()
+    assert.ok(Object.keys(models).length > 0)
+    assert.deepEqual(Object.values(models).filter((m) => m.npm !== "@ai-sdk/anthropic").map((m) => m.id), [])
+  }, { agyPath: null })
+  await withKit(async (kit) => {
+    assert.ok((await kit.models())["gemini-3.1-flash-image"])
+  }, { agyPath: null, env: { AGY_BRIDGE_IMAGE_MODEL: "1" } })
+})
+
 // agy asks the client to allow its own read_file on a path outside the media
 // folder (a client path), as agy 1.5.10 does; returns the bridge's answer.
 async function askReadFile(kit, agent, file) {

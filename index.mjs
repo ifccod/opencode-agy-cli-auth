@@ -265,6 +265,8 @@ const FORWARD_THINKING = process.env.AGY_BRIDGE_THINKING !== "0"
 // on as an image block, or, from some /v1/responses shapes, as the raw
 // image_url / input_image part. videoizeBody downloads links and turns all of
 // these into upstream's base64 image or video block. AGY_BRIDGE_VIDEO=0 turns it off.
+// Chat routing (local patch): see provider.models
+const imageModelOn = () => process.env.AGY_BRIDGE_IMAGE_MODEL === "1"
 const videoOn = () => !/^(?:0|false|off|no)$/i.test(process.env.AGY_BRIDGE_VIDEO || "")
 const VIDEO_MAX_BYTES = 100 * 1024 * 1024 // agy's file reading refuses larger files
 const videoUrlTypes = new Map() // url -> image or video mime, or "" when it is neither
@@ -11352,7 +11354,14 @@ export const AntigravityBridgePlugin = async () => {
             } : {}),
           }
         }
-        out[IMAGE_MODEL_ID] = imageModelEntry(PROVIDER_ID)
+        // Chat routing (local patch). The image model is the catalog's only
+        // @ai-sdk/openai-compatible entry, and with it listed magpie (0.1.4479)
+        // sends an id it can't find in the catalog, such as an effort-suffixed
+        // gemini-4-hydrogen-medium, to the plugin as /v1/chat/completions. The
+        // bridge answers every request as Messages, so magpie reads no reply,
+        // retries up to 4 times (each a real agy turn) and returns 502 "an
+        // empty reply". Off unless AGY_BRIDGE_IMAGE_MODEL=1.
+        if (imageModelOn()) out[IMAGE_MODEL_ID] = imageModelEntry(PROVIDER_ID)
         return out
        })
       },
