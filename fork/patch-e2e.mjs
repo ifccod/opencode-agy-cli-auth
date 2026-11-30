@@ -100,6 +100,39 @@ test("a video sent as an image block, inline or by link, goes to agy as a file f
   }
 })
 
+// Video (local patch): an image by link, as an image block's url source or
+// the raw image_url / input_image part, reaches agy inline (agy takes no links).
+test("an image by link or as a raw image_url part goes to agy as inline base64", async () => {
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(24)])
+  const server = http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/octet-stream" }); res.end(png) })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const url = `http://127.0.0.1:${server.address().port}/pic`
+  try {
+    await withKit(async (kit) => {
+      kit.defaultPrompt = async (agent) => {
+        await agent.text("seen")
+        return { stopReason: "end_turn" }
+      }
+      const ask = (block, user) => kit.request(baseBody({ model: "gemini-3.8-flash-high", metadata: { user_id: user }, messages: [{ role: "user", content: [
+        { type: "text", text: "what is in it?" }, block] }] }))
+      for (const [user, block] of [["src-url", { type: "image", source: { type: "url", url } }],
+        ["raw-obj", { type: "image_url", image_url: { url } }], ["raw-str", { type: "input_image", image_url: url }],
+        ["raw-data", { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }]]) {
+        const parsed = await readSse(await ask(block, user))
+        assert.equal(parsed.error, null, user)
+      }
+      const images = kit.acpLog.filter((e) => e.method === "session/prompt").flatMap((e) => e.params.prompt).filter((p) => p.type === "image")
+      assert.equal(images.length, 4)
+      for (const image of images) {
+        assert.equal(image.mimeType, "image/png")
+        assert.deepEqual(Buffer.from(image.data, "base64"), png)
+      }
+    }, { promptImages: true, env: { AGY_BRIDGE_VIDEO_PRIVATE: "1" } })
+  } finally {
+    server.close()
+  }
+})
+
 // agy asks the client to allow its own read_file on a path outside the media
 // folder (a client path), as agy 1.5.10 does; returns the bridge's answer.
 async function askReadFile(kit, agent, file) {
