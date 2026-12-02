@@ -45,15 +45,10 @@ fork/fork.sh sync          # 默认合并上游 main；也可以指定 ref：for
   5. fetch 里 `let keptSession = false` 后面、匹配工具结果之前的入口判断。
 
   `fork/patch-e2e.mjs` 的两个 retry 用例可以验证。容量不足改 503 的补丁上游 0.1.95 已自带，不再是我们的补丁；`patch-e2e.mjs` 里的 busy 用例留着当回归测试。
-- 工具被拒后回空的修复（`Denied ending (local patch)`），挂在三个位置（0.1.161 起上游改用默认 agent，`bridgeAgentFiles` 的说明已写明 agy 自带工具关闭、带媒体时只开 read_file，原来加在 agent 说明里的那行删了）：
-  1. `#onRequest` 的拒绝分支，在 `deniedPermissions++` 后面记下 `turn.denied`；
-  2. `Turn.emitText` 开头清掉 `this.denied`；
-  3. `#runTurn` 里 `turn.flushText()` 之后：`turn.denied` 还在、并且这期间没有新的客户端工具调用时，抛出 `AgentTurnError`。
-
-  `fork/patch-e2e.mjs` 的两个 denied 用例可以验证这几处接得对不对。
+- 工具被拒后回空的修复（`Denied ending`）0.1.186 起已退役，用上游 0.1.182 的 `noteDenied()`/`TOOL_OFF_PROMPT`；合并时 `#onRequest` 拒绝分支一律用上游的。
 - 并行通道（`Parallel lanes (local patch)`），挂在六个位置：
   1. `acquireProcLocked` 前面的整段 helper（`LANE_TAG` 到 `heldFor`）；
-  2. `acquireProcLocked` 开头用 `pickLane` 取 `existing` 和 `key`（原来是 `pool.get(convKey)`，`key` 原来在后面才 `let key = convKey`，那一行已删）；
+  2. `acquireProcLocked` 开头（上游 0.1.181 的 `await checkBridge()` 之后）用 `pickLane` 取 `existing` 和 `key`（原来是 `pool.get(convKey)`，`key` 原来在后面才 `let key = convKey`，那一行已删）；
   3. 同一函数里，上游 `lineageVerdict` 那段之前插入的 `laneWanted` 分支，以及上游 `superseded` 事件后面的 `noteSuperseded`；`findLiveContinuedProc` 的条件多了 `key === convKey`，`why` 先取 `laneWhy`，`takeParked` 用 `key`；
   4. `takeParked(key, …)` 用通道的键；0.1.163 的 `parkRebase` 要求 `proc.convKey === convKey`，通道进程上不做 rebase、按旧办法整段重放；
   4b. `recoverStaleTurn` 里 `current` 按 `ctx.proc.convKey` 取，重放时带 `laneKey`；
@@ -102,7 +97,7 @@ fork/fork.sh release
 `fork/swap-agy-cli.sh <新spec>` 在容器里以 abc 身份运行，它会：
 
 - 备份插件配置，rm 旧来源，add 新来源。add 失败时自动把旧来源装回去。
-- 检查四项：来源对不对、登录状态和换之前是否一致、四处补丁是否都在（按 Video、Retry attach、Denied ending、Parallel lanes、Thinking when disabled、Chat routing 六种标记数）、插件进程是否重启（最多等 60 秒）。
+- 检查四项：来源对不对、登录状态和换之前是否一致、四处补丁是否都在（按 Video、Retry attach、Parallel lanes、Thinking when disabled、Chat routing 五种标记数）、插件进程是否重启（最多等 60 秒）。
 - 任何一项不符就以非 0 退出。
 
 ```sh
