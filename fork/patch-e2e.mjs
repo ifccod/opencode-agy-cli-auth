@@ -391,3 +391,38 @@ test("AGY_BRIDGE_DISABLED_EFFORT=0 keeps upstream's default level for thinking: 
     assert.equal(await launchedModel(kit, { thinking: { type: "disabled" } }, "off-upstream"), "gemini-4-argon-high")
   }, { env: { AGY_BRIDGE_DISABLED_EFFORT: "0" } })
 })
+
+// Restart notice: a conversation whose agy was evicted goes on with
+// session/resume in a new agy, and agy then tells the model its subagents
+// were "stopped due to server restart". That agy runs with the bridge's
+// AGENTS.md saying the notice is about nothing of the client's.
+async function resumedRules(env) {
+  return withKit(async (kit) => {
+    const rules = []
+    kit.defaultPrompt = async (agent) => {
+      const opened = kit.acpLog.findLast((e) => /^session\/(new|resume)$/.test(e.method) && e.params?.sessionId === agent.sessionId) ??
+        kit.acpLog.findLast((e) => e.method === "session/new")
+      rules.push({ method: opened.method, spawn: opened.spawn, text: fs.readFileSync(path.join(opened.params.cwd, "AGENTS.md"), "utf8") })
+      await agent.text("ok")
+      return { stopReason: "end_turn" }
+    }
+    const a = [{ role: "user", content: "conversation A" }]
+    await readSse(await kit.request(baseBody({ metadata: { user_id: "a" }, messages: a })))
+    // one agy at most: B's turn evicts A's agy, which parks A's session
+    await readSse(await kit.request(baseBody({ metadata: { user_id: "b" }, messages: [{ role: "user", content: "conversation B" }] })))
+    await readSse(await kit.request(baseBody({ metadata: { user_id: "a" },
+      messages: [...a, { role: "assistant", content: [{ type: "text", text: "ok" }] }, { role: "user", content: "A again" }] })))
+    const last = rules.at(-1)
+    assert.equal(last.method, "session/resume", "A's second turn resumed its session")
+    assert.notEqual(last.spawn, rules[0].spawn, "in another agy process")
+    return last.text
+  }, { sessionResume: true, env: { AGY_BRIDGE_MAX_PROCS: "1", AGY_BRIDGE_SPARE: "0", ...env } })
+}
+
+test("a session resumed in a new agy runs with the note that agy's restart notice is about nothing of the client's", async () => {
+  assert.match(await resumedRules({}), /"have been stopped due to server restart" only means this conversation went on in a new agy process.*Do not restart, re-dispatch/s)
+})
+
+test("AGY_BRIDGE_ALLOW_AGY_TOOLS=1 leaves the restart note out: agy's own background tasks really stop then", async () => {
+  assert.doesNotMatch(await resumedRules({ AGY_BRIDGE_ALLOW_AGY_TOOLS: "1" }), /server restart/)
+})
