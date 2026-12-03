@@ -6,7 +6,7 @@ import { agySpawnSpec, childEnv as agyChildEnv } from "./platform.mjs"
 import { familiesInGroup, nameIndex } from "./model-ids.mjs"
 import { cannotSignIn, isDead, noteDead, storedSignIn } from "./signin.mjs"
 import { writeDefaultAgentFiles } from "./default-agent.mjs"
-import { agyTooOld, MIN_AGY_VERSION } from "./agy-version.mjs"
+import { agyHasUsageSubcommand, agyTooOld, MIN_AGY_VERSION } from "./agy-version.mjs"
 import { currentHome } from "./account.mjs"
 
 // agy's own read, --version included. Magpie waits 20 seconds for a usage
@@ -691,10 +691,11 @@ export async function fetchUsage(agy, {
   // the folder agy reads in place of ~/.gemini when the app's gateway is on
   // there: { gateway, dir } (index.mjs's usageGeminiDir)
   geminiDir = async () => ({ gateway: false, dir: null }),
-  // agy -p /usage alone: an eligibility refusal stands, and neither agy acp
+  // a usage read alone: an eligibility refusal stands, and neither agy acp
   // nor agy's TUI (servedQuota) is started for it. magpie asks so for the
-  // one reading it makes, when the user asks for it: agy's own /usage, run
-  // headless, and nothing else (plugins#1824)
+  // one reading it makes, when the user asks for it: agy's own /usage (the
+  // `agy usage` subcommand on 1.5.22+, `agy -p /usage` before), and nothing
+  // else (plugins#1824)
   printOnly = false,
   // what a turn's agy acp is run with (index.mjs): its flags, by agy
   // (async), and its client name
@@ -766,7 +767,15 @@ export async function fetchUsage(agy, {
     // the quota: 5 to 10 seconds on a quick network, 20 or more behind a
     // slow proxy (2 to 3 seconds a call, plugins#1255), or on agy's first
     // start. It gets the whole deadline.
-    const result = await run(agy, [...folderArgs, "-p", "/usage", "--output-format", "json", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`], options).catch((error) => {
+    // agy 1.5.22 added `agy usage`, which asks the same question without
+    // entering print mode (and does not accept --print-timeout). The app's
+    // gateway folder is passed as --gemini_dir, which `agy usage` does not
+    // take, so a gateway account keeps the print-mode call.
+    const reportedVersion = version.stdout.trim()
+    const usageArgs = !folderArgs.length && agyHasUsageSubcommand(reportedVersion)
+      ? ["usage", "--output-format", "json"]
+      : [...folderArgs, "-p", "/usage", "--output-format", "json", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`]
+    const result = await run(agy, usageArgs, options).catch((error) => {
       if (error?.kind !== "timeout") throw error
       throw new UsageError(`agy's own usage read didn't finish in ${limit / 1000}s. agy asks Google about twelve times, one after another, before it has the quota, which takes longer behind a slow network or proxy. If this stays, check agy's network or proxy.`, { kind: "timeout", output: error.output })
     })
@@ -774,7 +783,7 @@ export async function fetchUsage(agy, {
     let report
     try { report = JSON.parse(result.stdout) } catch {}
     if (result.code === 0 && report?.status === "SUCCESS") return parseUsageReport(report)
-    if (result.code === 0 && !report?.status) return parseUsageReport(result.stdout)
+    if (result.code === 0 && !report?.status && result.stdout.trim()) return parseUsageReport(result.stdout)
     const said = report?.status && report.status !== "SUCCESS"
       ? text(report.error) || text(report.response)
       : result.stderr + "\n" + result.stdout
@@ -838,8 +847,8 @@ export const NO_AGY = "agy CLI not found. Sign in to this account again in magpi
 const NEEDS_SIGN_IN = "Sign in again from this account's Sign in in magpie, or run `agy` in a terminal; magpie doesn't run agy for usage until then."
 
 // what usage says while agy's access token is due to be renewed (below)
-export const DUE_FOR_RENEWAL = "agy's sign-in is due to be renewed, and agy renews it itself on this account's next chat; refresh usage again after that chat to read the quota. " +
-  "magpie doesn't run agy just for usage meanwhile: a renewal that fails there can open a Google sign-in in the browser."
+export const DUE_FOR_RENEWAL = "agy's sign-in is due to be renewed. Refresh this account's usage in magpie to have agy renew it and read the quota (`magpie quota refresh agy-cli` does too; magpie v0.1.5492 or later); a chat on this account renews it as well. " +
+  "magpie doesn't renew it in a read it makes by itself: a renewal that fails can open a Google sign-in in the browser."
 
 // what usage says while agy is still reading, past what the caller waits
 export const STILL_READING = "agy is still reading this account's quota (its own read takes longer here: a slow network or proxy, or agy's first start). " +
@@ -857,8 +866,13 @@ export const STILL_READING = "agy is still reading this account's quota (its own
 //   startup, a slow keyring), agy starts its own Google sign-in, which on
 //   Windows opens the browser past every shim (plugins#1234). agy's chats
 //   renew it; a refresh after one reads the quota (DUE_FOR_RENEWAL):
-//   nothing reads it by itself once a chat has renewed the token. The
-//   plugin never renews it, nor asks Google itself.
+//   nothing reads it by itself once a chat has renewed the token. A read
+//   the user started (asked: a refresh they pressed or ran, which magpie
+//   says) runs agy -p /usage all the same, and agy renews the token on its
+//   own path first: the user is there if Google asks them to sign in, and
+//   an account only watched for its quota (nothing chats through magpie)
+//   is read again (plugins#1923). The plugin never renews it, nor asks
+//   Google itself, and never sends a model request to have it renewed.
 // - an explicit authentication rejection, or an ended token hanging silently
 //   or with sign-in talk, blocks further background runs for that credential.
 //   Diagnostic-only output isn't evidence of a browser sign-in.
@@ -937,9 +951,11 @@ export function createUsageReader(resolveAgy, options = {}) {
     if (auth) saidExpired = true
     return { windows: [], error: heldError(held, at), signIn: auth ? "expired" : "kept" }
   }
-  // printOnly: agy -p /usage alone (fetchUsage); such a call never joins
-  // or takes a read that could have gone on to agy acp or agy's TUI
-  return async ({ printOnly = false } = {}) => {
+  // printOnly: a usage read alone (fetchUsage); such a call never joins
+  // or takes a read that could have gone on to agy acp or agy's TUI.
+  // asked: the user started this read (above); without it, as from a
+  // magpie that doesn't say, the read is magpie's own
+  return async ({ printOnly = false, asked: userAsked = false } = {}) => {
     const asked = Date.now()
     let stored
     try { stored = await signIn() } catch { stored = { state: "unknown" } }
@@ -975,8 +991,9 @@ export function createUsageReader(resolveAgy, options = {}) {
     let read = pending.get(reading)
     if (!read) {
       // an access token that has ended or ends within two minutes, with a
-      // refresh token: agy isn't run (plugins#1234, above)
-      if (stored?.state === "present" && stored.canRenew && stored.expiresAt > 0 && stored.expiresAt - now() < 2 * 60 * 1000) {
+      // refresh token: agy isn't run (plugins#1234, above), unless the
+      // user asked for this read (plugins#1923)
+      if (userAsked !== true && stored?.state === "present" && stored.canRenew && stored.expiresAt > 0 && stored.expiresAt - now() < 2 * 60 * 1000) {
         return { windows: [], error: DUE_FOR_RENEWAL, signIn: "kept" }
       }
       const entry = { waiting: 0 }
