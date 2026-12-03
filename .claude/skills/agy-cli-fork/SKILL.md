@@ -65,7 +65,7 @@ fork/fork.sh sync          # 默认合并上游 main；也可以指定 ref：for
 
   `fork/patch-e2e.mjs` 的三个 thinking 用例可以验证。上游 `test/smoke.mjs` 检查 disabled 时不出思考，所以 `fork/fork.sh test` 跑上游测试时设了 `AGY_BRIDGE_THINKING_WHEN_DISABLED=0`。
 - 模型目录不放图片模型（`Chat routing (local patch)`），挂在 2 个位置：`videoOn` 前面的 `imageModelOn()`；`provider.models` 末尾 `if (imageModelOn()) out[IMAGE_MODEL_ID] = …`。`fork/patch-e2e.mjs` 的 image model 用例验证；`fork/fork.sh test` 跑上游测试时设 `AGY_BRIDGE_IMAGE_MODEL=1`（上游 `test/images.mjs` 要它在目录里），testkit 放行了这个变量。上游以后如果再往目录里加非 Anthropic 协议的模型，同样会让带后缀的模型名走错协议，合并时留意 `npm:` 不是 `@ai-sdk/anthropic` 的条目。
-- 换进程通知的说明（`Restart notice (local patch)`），挂在 1 个位置：`bridgeAgentFiles()` 前面的常量 `RESTART_NOTICE_NOTE`，和函数里 `allowAgyTools` 返回之后的 `lines.push(RESTART_NOTICE_NOTE)`。`fork/patch-e2e.mjs` 的两个 restart 用例验证。上游如果把桥的规则从 `AGENTS.md` 挪到别处（比如 `systemPrompt.append`），这句跟着挪。
+- 换进程通知的说明（`Restart notice (local patch)`），挂在 1 个位置：`bridgeAgentFiles()` 前面的常量 `RESTART_NOTICE_NOTE`，和函数末尾 `return` 之前的 `lines.push(RESTART_NOTICE_NOTE)`（上游 0.1.203 起函数按 `search` 分两种写法，这一行放在两种写法之后，两种都要带上；0.1.204 合并时就是这样接回的）。`fork/patch-e2e.mjs` 的两个 restart 用例验证。上游如果把桥的规则从 `AGENTS.md` 挪到别处（比如 `systemPrompt.append`），这句跟着挪。
 - 解决原则：上游的改动全部保留，再把上面这些位置接回去。上游如果改了函数名或结构，就按新结构找等价的位置。
 - 解决完执行 `git add -A && git commit --no-edit`，再跑 `fork/fork.sh test`。
 
