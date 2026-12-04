@@ -65,6 +65,51 @@ test("the model quoting the high-traffic line mid-reply keeps it", async () => {
   })
 })
 
+// Appeal line (local patch): agy 1.5.24's banned-account ending, with the
+// appeal link after Google's sentence (seen on jun, 12-04).
+const BANNED_1524 = "\n⚠ This service has been disabled in this account for violation of Terms of Service. " +
+  "Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n"
+
+test("agy 1.5.24's banned ending with its appeal line fails the turn as a no-retry 403, however it streams", async () => {
+  for (const [n, chunks] of [[1, [BANNED_1524]], [2, [BANNED_1524.slice(0, 40), BANNED_1524.slice(40)]],
+    [3, [BANNED_1524.slice(0, 140), BANNED_1524.slice(140, 150), BANNED_1524.slice(150)]], [4, [BANNED_1524.trim()]]]) {
+    await withKit(async (kit) => {
+      kit.defaultPrompt = async (agent) => {
+        for (const chunk of chunks) await agent.text(chunk)
+        return { stopReason: "end_turn" }
+      }
+      const text = await (await kit.request(baseBody({ metadata: { user_id: `banned-1524-${n}` }, messages: [{ role: "user", content: "hi" }] }))).text()
+      const error = sseError(text)
+      assert.equal(error.type, "permission_error", `chunks ${n}`)
+      assert.equal(error.status, 403)
+      assert.equal(error.noRetry, true)
+      assert.ok(!text.includes("text_delta"), `chunks ${n}: nothing of it went as the reply`)
+    })
+  }
+  await withKit(async (kit) => {
+    kit.defaultPrompt = async (agent) => {
+      await agent.text(BANNED_1524)
+      return { stopReason: "end_turn" }
+    }
+    const response = await kit.request(baseBody({ metadata: { user_id: "banned-1524-json" }, messages: [{ role: "user", content: "hi" }], stream: false }))
+    assert.equal(response.status, 403)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+  })
+})
+
+test("the model quoting the banned sentence and then saying more keeps its reply", async () => {
+  await withKit(async (kit) => {
+    const said = BANNED_1524.split("\n\n")[0] + "\n\nSubmit Appeal: that is what agy printed, then I went on."
+    kit.defaultPrompt = async (agent) => {
+      await agent.text(said)
+      return { stopReason: "end_turn" }
+    }
+    const parsed = await readSse(await kit.request(baseBody({ metadata: { user_id: "banned-quoted" }, messages: [{ role: "user", content: "what did agy print?" }] })))
+    assert.equal(parsed.error, null)
+    assert.equal(parsed.content.filter((b) => b.type === "text").map((b) => b.text).join(""), said)
+  })
+})
+
 // Video (local patch): an OpenAI image_url video, inline or by link, reaches
 // upstream's media staging (view_file, the session's attachments folder).
 test("a video sent as an image block, inline or by link, goes to agy as a file for view_file", async () => {

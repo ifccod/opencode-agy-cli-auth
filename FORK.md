@@ -2,7 +2,7 @@
 
 本仓库 fork 自 [magpie-community/plugins](https://github.com/magpie-community/plugins) 的 `packages/agy-cli`，npm 包名是 `@magpie-community/opencode-agy-cli-auth`。上游的 LICENSE（MIT）和 NOTICE.md 原样保留。
 
-和上游相比多六处改动，都在 `index.mjs` 里（“容量不足报错改为 503”上游 0.1.95 已经自带、“工具被拒后不再回空”上游 0.1.182 已经自带，分叉里那两份已删除）：
+和上游相比多七处改动，都在 `index.mjs` 里（“容量不足报错改为 503”上游 0.1.95 已经自带、“工具被拒后不再回空”上游 0.1.182 已经自带，分叉里那两份已删除）：
 
 1. **视频和图片链接（OpenAI 写法）**：上游 0.1.155 起自带视频/音频输入，但只收 `video`/`audio` 块里的 base64；图片也只收 base64，链接一律 400（agy 本身不收图片链接）。补丁把 `image_url` 里的视频（`data:video/…` 或 http(s) 链接）、图片链接，以及 Magpie 从部分 `/v1/responses` 写法原样留下的 `image_url` / `input_image` 块，下载或解码后转成上游的 base64 `image`/`video` 块，之后全走上游。链接下载禁止内网地址，最大 100 MB，缓存一小时。代码里搜 `Video (local patch)`。
 2. **重发的请求接上原来那一轮**：客户端等不到首字就断开，把同一份请求再发一遍，而原请求还在跑；或者原请求的回复（一次工具调用）在路上丢了。上游插件对这种重发返回错误（0.1.106 之前一律是 409 `no active MCP call matches these tool results`，0.1.106 起原请求还在出流时是 503），要等原来那一轮结束才变，而原请求照常跑完并计费，产出没人收。现在重发的请求会等原请求出结果，拿到同一份回复，用量记 0，不重复计费。原请求失败或被取消时，重发的请求收到 503，客户端再发一次就会重新跑。已经正常结束、没有待答工具调用的回复不走这条路，再发一遍仍然重新生成。带工具结果的请求、原请求已经结束时，交给上游 0.1.131 的 `replay_tool_step`（比对整份请求的摘要，回放同一个消息 id）；本补丁只接原请求还在跑的重发，以及不带工具结果的请求丢了回复的重发。代码里搜 `R3. **工具被拒后不再回空**（已退役）：上游 0.1.182（#1805）自带：agy 自带工具被拒后这一轮既没正文也没工具调用时，先带说明重问一次（`TOOL_OFF_PROMPT`），再空才报错。分叉原来的 `Denied ending (local patch)` 是直接报错，而且排在上游重问之前，会把上游的重问截掉，所以 0.1.186 合并时删了。编号留着，免得别处引用对不上。
@@ -20,6 +20,8 @@ nied ending (local patch)`。
 6. **带思考档后缀的模型名不再 502**：上游 0.1.160 起在模型目录里加了 `gemini-3.1-flash-image`，它是目录里唯一的 `@ai-sdk/openai-compatible` 模型。目录里有它时，Magpie（0.1.4479）把目录里找不到的模型名（`gemini-4-hydrogen-medium` 这类带档位后缀的，Sub2API 的映射全是这种）按 `/v1/chat/completions` 交给插件；插件一律按 Messages 回复，Magpie 读不到内容，当成空回复重试 3–4 次（每次都真跑 agy、扣额度），最后 502 `an empty reply`。补丁默认不把图片模型放进目录，`AGY_BRIDGE_IMAGE_MODEL=1` 恢复。代价是不能经 agy 出图（2026-11-30 查机群，没有一条成功的出图请求）。代码里搜 `Chat routing (local patch)`。
 
 7. **agy 的“server restart”通知不再让模型重派任务**：会话第一次在另一个 agy 进程里收到 prompt 时（`session/resume` 或 `session/load`，不管旧进程有没有先 `session/close`），agy 会在用户消息后面加一步 `SYSTEM_MESSAGE`：`[Notice] All your subagents and background tasks have been stopped due to server restart. …`（agy 1.5.20、1.5.22 实测；同一进程里接着问、或同进程 close 后再 resume 都没有）。插件的进程被挤掉（`AGY_BRIDGE_MAX_PROCS` 满了按 LRU 回收、闲置 10 分钟、插件进程重启）之后，下一轮就在新进程上 resume，忙的机器上大约一半的轮次会带这条。ZCode 用户的模型把它当成客户端自己的子代理断了，又派了一遍。agy 没有关掉它的参数、capability 或 `_meta`。插件默认用 hook 拦掉 agy 自带的全部工具，agy 在桥接会话里不会有自己的子代理或后台任务，这条通知说的事从来没发生过。补丁在每个会话工作区的 `AGENTS.md`（插件自己的规则）里加一句：这条通知只表示换了 agy 进程，客户端的东西都没停，不要因此重启、重派或复查，也不要提它。通知本身还在，模型照样看得到，只是被告知忽略，所以这是兜底，不保证每个模型每次都听。`AGY_BRIDGE_ALLOW_AGY_TOOLS=1` 时不加这句，因为那时 agy 的后台任务是真的停了。agy 在新进程里 resume 时会重读 `AGENTS.md`，所以升级前开的会话也能用上这句。规则内容固定，前后进程一样，resume 的缓存不受影响；只有升级后旧会话第一次 resume 时规则变了，那一轮不命中缓存（实测 `cachedReadTokens` 从约 7.7k 变成 0），之后恢复。代码里搜 `Restart notice (local patch)`。
+
+8. **agy 1.5.24 的封号结尾仍按 403 报**：agy 1.5.24 在封号原话（`⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.`）后面多打一行 `Submit Appeal: https://antigravity.google.com/appeal`。上游只认后面什么都不跟的结尾，于是把这段当正文、以 200 回给客户端，网关不换号（2026-12-04 机群被封的号都这样）。补丁让两种封号原话后面跟 `Submit Appeal: <不含空白的链接>`（或它流到一半的开头）时仍算 agy 的结尾，照旧回 403 `permission_error`、不重试；原话后面是别的字仍算模型在引用。代码里搜 `Appeal line (local patch)`，`fork/patch-e2e.mjs` 两个 banned 用例验证。上游修了就删掉。
 
 ## 为什么要绕一圈
 
