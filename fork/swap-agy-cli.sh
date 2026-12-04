@@ -4,6 +4,8 @@
 set -u
 NEW="$1"
 M=/config/.local/bin/magpie
+# newer containers (find-1, 2026-12) have no user copy; svc-magpie's run script falls back the same way
+[ -x "$M" ] || M=/usr/local/bin/magpie
 C=/config/.config/magpie
 
 state() { "$M" plugin 2>&1 | grep -E "^ +agy-cli " | sed -E "s/.*\)  //" | head -1; }

@@ -131,7 +131,7 @@ magpie plugin                        # agy-cli 应该仍然是 signed in
 - 正在运行的网关会自己重启插件进程，加载新代码，不用重启 Magpie 服务。可以看 `plugin-host` 进程的启动时间来确认。
 
 - ecomspy 容器的操作规矩（用 abc 用户、`/config/.local/bin/magpie`、改完还原属主）见 `/Users/cuican/Downloads/python/magpie-agy/AGENTS.md`。
-- 在容器里执行时用 `docker exec -u abc -e HOME=/config <容器> bash -c '…'`，命令里一律写绝对路径 `/config/.local/bin/magpie`。`bash -lc` 会重置 PATH，裸写 `magpie` 会跑到镜像自带的旧版 0.1.3369。
+- 在容器里执行时用 `docker exec -u abc -e HOME=/config <容器> bash -c '…'`，命令里一律写绝对路径 `/config/.local/bin/magpie`。`bash -lc` 会重置 PATH，裸写 `magpie` 会跑到镜像自带的 `/usr/local/bin/magpie`（老容器上是旧版 0.1.3369）。例外：较新的容器（如 find-1）没有 `/config/.local/bin/magpie`，`svc-magpie` 启动脚本退回镜像自带的那个（0.1.4479），这时就用它；`swap-agy-cli.sh` 已按同样顺序找。
 - 部署完的验证用 `/Users/cuican/Downloads/python/magpie-agy/memory/video-input.md` 里的测试法：用 OpenAI 协议的 `image_url` 发 `data:video/mp4;base64` 或公网链接，看能不能答出画面内容和人声。
 - 换安装来源前先确认登录还在：`magpie plugin` 里 `agy-cli` 应该显示 `signed in`。
 
