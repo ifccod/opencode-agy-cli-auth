@@ -303,6 +303,18 @@ test("an account of agy's own that agy held once reads its own usage, and sends 
       assert.equal(due.error, DUE_FOR_RENEWAL)
       assert.notEqual(due.signIn, "expired")
       assert.deepEqual(asked, [])
+      // Switch automatically's read (printOnly, not asked) is magpie's own:
+      // held the same way
+      const dueSwitch = await kit.plugin.auth.usage(async () => a, {}, { printOnly: true })
+      assert.equal(dueSwitch.error, DUE_FOR_RENEWAL)
+      assert.deepEqual(asked, [])
+      // a refresh the user pressed (plugins#1923): agy -p /usage runs in a's
+      // kept home, where agy renews the token itself, and a's quota is read
+      const mine = await kit.plugin.auth.usage(async () => a, {}, { printOnly: true, asked: true })
+      assert.equal(mine.error, undefined, JSON.stringify(mine))
+      assert.notEqual(mine.signIn, "expired")
+      assert.equal(mine.windows.find(w => !w.model)?.used, 10)
+      assert.deepEqual(asked, ["a@example.com"])
 
       // agy says Google no longer takes a's kept sign-in: a's card says to sign in again
       fs.writeFileSync(keptFile, JSON.stringify(signIn("a@example.com", "2099-01-01T00:00:00Z")))
@@ -868,6 +880,61 @@ test("#1064 慢 agy：第一次 models() 给静态目录，后台列完只列 Ge
     assert.equal(kit.modelsSpawns.length, 2)
     assert.equal(kit.acpSpawns.length, 1)
   })
+})
+
+// mayne_wong on X: an account moved from the Antigravity plugin kept
+// showing Google AI Pro after it became Ultra. agy acp named g1-ultra-tier,
+// but the usage reading named no plan, and magpie keeps the last plan it
+// was told. The reading now names the plan of the tier agy acp last named,
+// after a restart too (the saved catalog), and none for a tier it doesn't
+// know.
+test("the usage reading names the plan of the tier agy acp named for the account, after a restart too", { timeout: 30_000 }, async () => {
+  const keyring = email => "go-keyring-base64:" + Buffer.from(JSON.stringify({
+    token: { access_token: "ya29." + email, refresh_token: "1//r", expiry: "0001-01-01T00:00:00Z" },
+    auth_method: "consumer", id_token_email: email,
+  })).toString("base64") + "\n"
+  const net = noFetch()
+  try {
+    for (const [tier, plan] of [["g1-ultra-tier", "Google AI Ultra"], ["g1-pro-tier", "Google AI Pro"], ["g1-someday-tier", undefined]]) {
+      const shared = fs.mkdtempSync(path.join(os.tmpdir(), "agy-plan-"))
+      try {
+        const agy = path.join(shared, process.platform === "win32" ? "agy.exe" : "agy")
+        fs.writeFileSync(agy, "#!/bin/sh\nexit 99\n", { mode: 0o755 })
+        const env = { XDG_STATE_HOME: path.join(shared, "state") }
+        const a = { type: "oauth", key: "agy", metadata: { email: "a@example.com" } }
+        const options = { ...SLOW_AGY, platform: "darwin", agyPath: agy, env, storedSignIn: keyring("a@example.com"), sessionTier: { id: tier, name: plan ?? "Someday" } }
+        options.onSpawn = usageThroughAgy(options, { asked: [] })
+        await withKit(options, async (kit) => {
+          const before = await kit.plugin.auth.usage(async () => a, {})
+          assert.equal(before.error, undefined, JSON.stringify(before))
+          assert.equal(before.plan, undefined, `${tier}: a plan before agy acp named a tier`)
+          assertFallbackPresent(await kit.models())
+          await warmed(kit)
+          kit.clock.advance(60_000)
+          await kit.refresh()
+          await warmed(kit)
+          assert.ok(kit.acpSpawns.length >= 1, "agy acp never opened a session")
+          const after = await kit.plugin.auth.usage(async () => a, {})
+          assert.equal(after.error, undefined, JSON.stringify(after))
+          assert.equal(after.plan, plan, `${tier}: ${JSON.stringify(after)}`)
+          await warmed(kit)
+        })
+        const restarted = { ...SLOW_AGY, platform: "darwin", agyPath: agy, env, storedSignIn: keyring("a@example.com") }
+        restarted.onSpawn = usageThroughAgy(restarted, { asked: [] })
+        await withKit(restarted, async (kit) => {
+          const u = await kit.plugin.auth.usage(async () => a, {})
+          assert.equal(u.error, undefined, JSON.stringify(u))
+          assert.equal(u.plan, plan, `${tier} after a restart: ${JSON.stringify(u)}`)
+          assert.equal(kit.acpSpawns.length, 0, "agy acp started for the plan")
+          await warmed(kit)
+        })
+      } finally {
+        fs.rmSync(shared, { recursive: true, force: true })
+      }
+    }
+  } finally {
+    net.restore()
+  }
 })
 
 // #1086（yinbing-666）：重启后就列出上次的完整目录，而不是只有 Gemini；
