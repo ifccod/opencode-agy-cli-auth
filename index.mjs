@@ -153,6 +153,19 @@ const QUOTA_RESET_RE = /Resets in [0-9hms]+|Your quota will reset after [0-9hms]
 const CREDITS_CORE = AGENT_ERROR_CORES[2]
 const VERIFY_CORE = AGENT_ERROR_CORES[5]
 const DISABLED_CORE = AGENT_ERROR_CORES[6]
+// Appeal line (local patch). agy 1.5.24 follows the banned-account sentence
+// with "\n\nSubmit Appeal: https://antigravity.google.com/appeal\n". With
+// that line after it the ending wasn't read as agy's, and a banned account
+// answered 200 with Google's sentence as the reply (ecomspy, 12-04). The
+// line, or its start while it streams, still counts as the ending; any
+// other text after the sentence is the model quoting it, as before.
+const APPEAL_LINE = "Submit Appeal: "
+function endsAgentError(core, after) {
+  const tail = after.trim()
+  if (!tail) return true
+  if (core !== DISABLED_CORE && core !== AGENT_ERROR_CORES[4]) return false
+  return APPEAL_LINE.startsWith(tail) || (tail.startsWith(APPEAL_LINE) && !/\s/.test(tail.slice(APPEAL_LINE.length)))
+}
 // agy's ending when every retry met Google's "no capacity" 503 (ifccod):
 // "⚠ Our servers are experiencing high traffic right now, please try again
 // in a minute. (UNAVAILABLE (code 503): No capacity available for model
@@ -2880,7 +2893,7 @@ class Turn {
     if (this.openBanner >= 0) return this.openBanner
     for (const core of AGENT_ERROR_CORES) {
       const marker = text.lastIndexOf(core)
-      if (marker >= 0 && !text.slice(marker + core.length).trim()) return this.lineFrom(text, marker)
+      if (marker >= 0 && endsAgentError(core, text.slice(marker + core.length))) return this.lineFrom(text, marker) // Appeal line (local patch)
     }
     const quota = this.quotaEnding(text)
     const ending = Math.max(

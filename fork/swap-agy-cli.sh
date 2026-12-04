@@ -40,7 +40,7 @@ fi
 now=$(spec)
 after=$(state)
 # distinct patch markers present (one per patch, however many lines carry it)
-p=$(grep -o -e "Video (local patch)" -e "Retry attach (local patch)" -e "Parallel lanes (local patch)" -e "Thinking when disabled (local patch)" -e "Chat routing (local patch)" -e "Restart notice (local patch)" \
+p=$(grep -o -e "Video (local patch)" -e "Retry attach (local patch)" -e "Parallel lanes (local patch)" -e "Thinking when disabled (local patch)" -e "Chat routing (local patch)" -e "Restart notice (local patch)" -e "Appeal line (local patch)" \
   "$C/plugins/node_modules/@magpie-community/opencode-agy-cli-auth/index.mjs" | sort -u | wc -l | tr -d " ")
 h=""
 for _ in $(seq 1 60); do
