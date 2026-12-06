@@ -10,7 +10,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { ACCOUNT_DISABLED_REFUSED, agyRefusal, createUsageReader, isEligibilityRefusal, USAGE_RENEW_OPTION, usageRenewEnabled, verifyAskedAtSignIn, verifyLinkIn, verifyRefused } from "./usage.mjs"
 import { catalogRows, isOrchestrator, storeCatalogRows } from "./model-ids.mjs"
-import { anotherAccount, anotherSignIn, backgroundBlocked, cannotSignIn, forgetStoredSignIn, heldByAnother, homeForOwn, isKeptId, keepOwn, keptFor, keptOthers, notHeldError, ownerUnknown, signedInEmail, storedEmail, storedSignIn, storedSignInNow, unknownOwnerError, whoOf } from "./signin.mjs"
+import { OUT_OF_REACH, anotherAccount, anotherSignIn, backgroundBlocked, cannotSignIn, forgetStoredSignIn, heldByAnother, homeForOwn, isKeptId, keepOwn, keptFor, keptOthers, notHeldError, ownerUnknown, signedInEmail, storedEmail, storedSignIn, storedSignInNow, unknownOwnerError, whoOf } from "./signin.mjs"
 import { sanitizePatternFields } from "./re2-pattern.mjs"
 import { startLogin } from "./login.mjs"
 import { accountsDir, currentHome, dropHome, homeIdOfAuth, homeOf, inAccount, newHome, tokenFile } from "./account.mjs"
@@ -154,14 +154,20 @@ const AGENT_ERROR_CORES = AGENT_ERROR_MARKERS.map((marker) => marker.trim())
 // a line of its own. agy 1.5.24 puts "Submit Appeal: https://…" (its own
 // label) under the banned-account notice, and a notice with that link after
 // it read as the model quoting it, so the ban was a 200 answer (plugins#2084).
-// partial: the last line may be one such link still streaming.
+// Real agy also writes the error's own id on a line of its own, "Error ID:
+// 39886947-5706-4b4f-8470-102255a4e128-1", under the link (agy-tui showed
+// it, plugins#2084): one word after the label, and that is agy's too.
+// partial: the last line may be one such link still streaming (an id cut
+// short is a whole id line, or up to "Error ID: " a link's start).
 const NOTICE_LINK_LINE = /^[A-Z][A-Za-z ]{0,40}: https:\/\/\S+$/
 const NOTICE_LINK_START = /^[A-Z][A-Za-z ]{0,40}(?::(?: (?:h(?:t(?:t(?:p(?:s(?::(?:\/(?:\/\S*)?)?)?)?)?)?)?)?)?)?$/
+const NOTICE_ID_LINE = /^Error ID: [\w-]+$/
 function noticeTail(rest, partial = false) {
   const lines = rest.split("\n").map((line) => line.trim())
   if (lines[0]) return false
   const last = lines.length - 1
-  return lines.every((line, i) => !line || NOTICE_LINK_LINE.test(line) || (partial && i === last && !rest.endsWith("\n") && NOTICE_LINK_START.test(line)))
+  return lines.every((line, i) => !line || NOTICE_LINK_LINE.test(line) || NOTICE_ID_LINE.test(line) ||
+    (partial && i === last && !rest.endsWith("\n") && NOTICE_LINK_START.test(line)))
 }
 // agy's ending for an account whose own quota is used up, with Google's
 // time until it is back on the same line: "⚠ Individual quota reached.
@@ -181,6 +187,10 @@ const QUOTA_MARKERS = QUOTA_CORES.map((core) => "\n" + core)
 const quotaReached = (detail) => /\b(?:individual|third-party) quota reached\b/i.test(detail || "")
 const QUOTA_DETAIL_RE = /QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|code 429\b/i
 const QUOTA_RESET_RE = /Resets in [0-9hms]+|Your quota will reset after [0-9hms]+/i
+// Google's content safety refusal of a model call, as agy logs it
+// ("agent executor error: generating and executing: A response attempt was
+// blocked by content safety filters: …", plugins#2097)
+const CONTENT_SAFETY_RE = /\bA response attempt was blocked by content safety filters\b/i
 const CREDITS_CORE = AGENT_ERROR_CORES[2]
 const VERIFY_CORE = AGENT_ERROR_CORES[5]
 const DISABLED_CORE = AGENT_ERROR_CORES[6]
@@ -797,27 +807,49 @@ async function listOffered(agyPath, { ask = false } = {}) {
 }
 
 // ask: the list is being asked for (a sign-in, a refresh, or no list yet),
-// so agy acp may be asked in place of `agy models`; asked says it was.
+// so agy acp may be asked in place of `agy models`; asked says it was, and
+// asked.why says why a listing that gave no list gave none (notListedWhy).
 async function listAgyModels(agyPath, { ask = false, asked = {} } = {}) {
   // a listing nobody asked for doesn't run an agy that would start its own
   // Google sign-in (signin.mjs); the catalog it has stays
-  if (await backgroundBlocked()) return null
+  const blocked = await backgroundBlocked()
+  if (blocked) {
+    asked.why = blocked === OUT_OF_REACH ? blocked : `${blocked}, so it can't list this account's models. Sign in again.`
+    return null
+  }
   if (await gatewayListed(agyPath)) {
     asked.offer = ask
-    return listOffered(agyPath, { ask })
+    const list = await listOffered(agyPath, { ask })
+    if (!list) asked.why = "agy acp offered no model: agy is not signed in to Google. Sign in again."
+    return list
   }
   const { err, stdout, stderr, code, timedOut } = await execOnce(agyPath, await modelsArgs(agyPath), { timeoutMs: 15_000, unrefTimer: true })
   // null, not FALLBACK_MODELS: a failed listing must not overwrite a dynamic catalog.
   if (err || timedOut || code !== 0) {
-    if (err || timedOut) return null
+    if (err) {
+      asked.why = `couldn't run agy at ${agyPath}: ${err.message ?? err}`
+      return null
+    }
+    if (timedOut) {
+      asked.why = "`agy models` didn't answer in 15s. Refresh the list to ask it again."
+      return null
+    }
     const why = agyRefusal(`${stderr}\n${stdout}`)
     if (ask && isEligibilityRefusal(why)) asked.offer = true
     const served = await servedDespite(agyPath, why, { ask })
     noteRefusal(served ? "" : why)
+    if (!served) asked.why = why || `\`agy models\` failed: ${lastLine(stderr, stdout) || `exit ${code}`}`
     return served
   }
   noteRefusal("")
-  return parseAgyModels(stdout)
+  const list = parseAgyModels(stdout)
+  if (!list) asked.why = "`agy models` listed no model for this account"
+  return list
+}
+
+// lastLine is the last line agy wrote, its error as it says it.
+function lastLine(...outputs) {
+  return outputs.map(o => String(o ?? "").trim()).find(Boolean)?.split(/\r?\n/).map(l => l.trim()).filter(Boolean).at(-1) ?? ""
 }
 
 // plugins#1602 (cyclonevox: Google AI Pro, region SG): loadCodeAssist names
@@ -1045,6 +1077,8 @@ const OFFER_RECHECK_MS = 5 * 60 * 1000
 // - offerAskPromise, offeredGen: askOffer below.
 // - offerRecheckAt: when a request last put the offer in doubt
 //   (recheckOffer).
+// - listFailed: why the last listing gave no list ("" once one did), which
+//   models() tells magpie (notListedWhy).
 const modelStates = new Map()
 
 function ms() {
@@ -1061,6 +1095,7 @@ function ms() {
       offerAskPromise: null,
       offeredGen: 0,
       offerRecheckAt: null,
+      listFailed: "",
     }
     modelStates.set(home, state)
   }
@@ -1828,6 +1863,8 @@ function useAgyPath(agyPath) {
   if (ms().cachedModelCatalog.agyPath !== null) forgetOffered()
   ms().cachedModelCatalog = startingModelCatalog(agyPath)
   ms().modelCatalogRefreshPromise = null
+  // what another agy failed with isn't this one's
+  ms().listFailed = ""
 }
 
 function listKey(list) {
@@ -1842,6 +1879,7 @@ function storeListedCatalog(agyPath, list, lastAttemptAt) {
   saveCatalog(agyPath, { list })
   // The usage reader names ids on its windows from the catalog being served.
   storeCatalogRows(list)
+  ms().listFailed = ""
   ms().cachedModelCatalog = {
     agyPath,
     list,
@@ -1891,15 +1929,19 @@ async function loadModelCatalog(agyPath, { refresh = false } = {}) {
     // eligibility refusal agy acp serves anyway) agy acp is asked in its
     // place. The offer apart from that is asked on a refresh only.
     const asked = {}
+    const state = ms()
     const listing = listAgyModels(agyPath, { ask: true, asked }).then(async (list) => {
       if (list?.length && ms().cachedModelCatalog === current) {
         storeListedCatalog(agyPath, list, current.lastAttemptAt)
         // the user asked: what agy acp offers is asked too, unless the
         // listing asked it already (a gateway agy, an eligibility refusal)
         if (refresh && !asked.offer) await askOfferOnce(agyPath)
+      } else if (!list?.length && state.cachedModelCatalog === current) {
+        state.listFailed = asked.why || "`agy models` listed no model for this account"
       }
-    }).catch(() => {
+    }).catch((e) => {
       // Keep the last successful catalog, including dynamic-only models.
+      if (state.cachedModelCatalog === current) state.listFailed = `listing agy's models failed: ${e?.message ?? e}`
     }).finally(() => {
       if (ms().modelCatalogRefreshPromise === listing) ms().modelCatalogRefreshPromise = null
     })
@@ -1909,6 +1951,31 @@ async function loadModelCatalog(agyPath, { refresh = false } = {}) {
     await briefly(ms().modelCatalogRefreshPromise, refresh ? MODEL_CATALOG_REFRESH_WAIT_MS : MODEL_CATALOG_FAST_WAIT_MS)
   }
   return catalogOf(ms().cachedModelCatalog)
+}
+
+// notListedWhy is why models() serves no list of the account's own yet, in
+// words the user can act on: no agy, agy's last listing failed (and how),
+// or agy is still answering.
+function notListedWhy(agy) {
+  if (!agy) return agyNotFoundWhy()
+  const state = ms()
+  if (!state.cachedModelCatalog.isFallback) {
+    return "agy acp is still saying which models it offers this account. Refresh the list in a moment."
+  }
+  // a listing that failed says so while the next one runs: one that fails
+  // every time would otherwise read as still running
+  if (state.listFailed) return state.listFailed
+  if (state.modelCatalogRefreshPromise) {
+    return "agy is still listing this account's models (`agy models` takes a few seconds). Refresh the list in a moment."
+  }
+  return "agy hasn't listed this account's models yet. Refresh the list to ask it."
+}
+
+function agyNotFoundWhy() {
+  const where = process.platform === "win32"
+    ? "AGY_PATH, PATH, %LOCALAPPDATA%\\agy\\bin, %LOCALAPPDATA%\\Programs\\Antigravity\\bin, ~\\.local\\bin and ~\\.gemini\\bin"
+    : "AGY_PATH, PATH, ~/.local/bin, ~/.gemini/bin, /usr/local/bin and /opt/homebrew/bin"
+  return `agy CLI not found (looked in ${where}). Sign in again to have magpie install it, or install Antigravity CLI yourself: ${AGY_MANUAL}`
 }
 
 function modelLimits(id) {
@@ -4475,6 +4542,17 @@ class Proc {
         `agy bridge: Antigravity answered 429 to this system prompt: ${detail} — ${hint(this.instructions)}`,
         "invalid_request_error",
       )
+    }
+    // Google's content safety filters refused the model call, after agy
+    // tried it again (sinsoul, plugins#2097, under agy-tui): a 400
+    // content_filter, qoder's convention (plugins#1264), which magpie reads
+    // as the request's refusal, so no account is rested for it
+    if (CONTENT_SAFETY_RE.test(detail)) {
+      const error = new AgentTurnError(`agy bridge: ${detail} — Google's content safety filters refused this request; ` +
+        "sent again unchanged it is refused again, so change what was refused (an image or words in the conversation) or start a new conversation",
+      "content_filter")
+      error.httpStatus = 400
+      return error
     }
     if (QUOTA_DETAIL_RE.test(detail) || quotaReached(detail)) {
       return withReset(new AgentTurnError(
@@ -12988,7 +13066,11 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
         // still running): a short offer frozen into magpie's list hid the
         // full one agy acp gave seconds later (plugins#1804).
         if (ms().cachedModelCatalog.isFallback || ((!ms().acpOfferedModels || ms().offeredStale) && (ms().modelCatalogRefreshPromise || ms().offerAskPromise))) {
+          // true, as every magpie compares it; and why beside it, which a
+          // magpie that reads it shows in place of its own guess ("the
+          // plugin couldn't get its vendor's list", DistantGuy on Discord)
           out[Symbol.for("magpie.fellBack")] = true
+          out[Symbol.for("magpie.fellBackWhy")] = notListedWhy(agy)
         }
         for (const model of catalog.models) {
           const imageModel = /^(?:gemini-|claude-)/.test(model.id)
