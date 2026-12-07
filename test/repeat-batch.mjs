@@ -1852,6 +1852,36 @@ test("agy's Verification Required on a model call says Google's logged words, an
   }
 })
 
+// sinsoul (plugins#2097, under agy-tui): Google's content safety refusal,
+// as agy logs it, behind agy's generic ending. It was a 502 api_error
+// another account was asked after, and refused again there.
+test("plugins#2097: agy's content safety refusal fails the turn as a 400 content_filter, streamed or not", async () => {
+  const logged = "A response attempt was blocked by content safety filters: The model could not generate output because the input image violates Google's [Generative AI Prohibited Use policy](https://policies.google.com/terms/generative-ai/use-policy). If you think this was an error, [send feedback](https://aistudio.google.com/docs/troubleshooting)."
+  for (const stream of [true, false]) {
+    await withKit({}, async (kit) => {
+      kit.defaultPrompt = async (agent) => {
+        fs.appendFileSync(agyLogOf(kit), `E1206 10:21:07.481000 6120 errorreport.go:307] agent executor error: generating and executing: ${logged}\n`)
+        await agent.text("\n⚠ Agent execution terminated due to error.\n")
+        return { stopReason: "end_turn" }
+      }
+      const response = await kit.request(baseBody({ metadata: { user_id: `content-safety-${stream}` },
+        messages: [{ role: "user", content: "hello" }], stream }))
+      if (stream) {
+        const error = sseError(await response.text())
+        assert.equal(error.type, "content_filter")
+        assert.equal(error.status, 400)
+        assert.ok(error.message.includes(logged), error.message)
+        assert.match(error.message, /sent again unchanged it is refused again/)
+      } else {
+        assert.equal(response.status, 400)
+        const body = await response.json()
+        assert.equal(body.error.type, "content_filter")
+        assert.ok(body.error.message.includes(logged), body.error.message)
+      }
+    })
+  }
+})
+
 test("agy's Verification Required ending carries the link agy logged, as a non-stream HTTP 403", async () => {
   const link = "https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=AKgnsbv"
   await withKit({}, async (kit) => {
@@ -2125,6 +2155,104 @@ test("agy 1.5.10's banned-account ending fails the turn as a no-retry 403, strea
     assert.equal(response.status, 403)
     assert.equal(response.headers.get("x-should-retry"), "false")
     assert.equal(body.error.type, "permission_error")
+  })
+})
+
+// agy 1.5.24, a banned account (plugins#2084, yumi233): the same sentence,
+// then the appeal link agy writes under it ("Submit Appeal" is agy's own
+// label). The link after the notice made it read as the model quoting it,
+// and the whole reply was a 200 that no other account was asked after.
+const BANNED_1524 = "\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n"
+
+test("plugins#2084: agy 1.5.24's banned ending with its appeal link fails the turn as a no-retry 403", async () => {
+  // whole, cut inside the notice, cut inside the link's label and inside its URL
+  for (const chunks of [
+    [BANNED_1524],
+    [BANNED_1524.slice(0, 20), BANNED_1524.slice(20)],
+    [BANNED_1524.slice(0, 150), BANNED_1524.slice(150, 160), BANNED_1524.slice(160)],
+    [BANNED_1524.slice(0, -20), BANNED_1524.slice(-20, -1), BANNED_1524.slice(-1)],
+  ]) {
+    await withKit({}, async (kit) => {
+      markerAgent(kit, chunks)
+      const response = await kit.request(baseBody({ metadata: { user_id: "banned-1524" },
+        messages: [{ role: "user", content: "111" }] }))
+      const text = await response.text()
+      const error = sseError(text)
+      assert.equal(error.type, "permission_error")
+      assert.equal(error.status, 403)
+      assert.equal(error.noRetry, true)
+      assert.match(error.message, /disabled this account's access[\s\S]*Terms of Service[\s\S]*appeal/)
+      assert.ok(!text.includes("⚠") && !text.includes("Submit Appeal"), "no banner reaches the client")
+    })
+  }
+  await withKit({}, async (kit) => {
+    markerAgent(kit, [BANNED_1524.trimStart()])
+    const response = await kit.request(baseBody({ metadata: { user_id: "banned-1524-json" },
+      messages: [{ role: "user", content: "111" }], stream: false }))
+    assert.equal(response.status, 403)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    assert.equal((await response.json()).error.type, "permission_error")
+  })
+})
+
+test("plugins#2084: the model quoting the banned notice and a link, then going on, is still its reply", async () => {
+  const quoted = BANNED_1524 + "\nThat is what agy prints when Google has disabled the account."
+  await withKit({}, async (kit) => {
+    markerAgent(kit, [quoted.slice(0, 160), quoted.slice(160)])
+    const parsed = await readSse(await kit.request(baseBody({ metadata: { user_id: "banned-1524-quoted" },
+      messages: [{ role: "user", content: "what does a banned agy print?" }] })))
+    assert.equal(parsed.error, null)
+    assert.equal(replyText(parsed), quoted)
+  })
+})
+
+// yumi233 again (plugins#2084), real agy's bytes as agy-tui drew them: no
+// blank line before the link, and the error's own id on a line under it.
+// That id line made the notice read as something else after it.
+const BANNED_ERROR_ID = "\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\nSubmit Appeal: https://antigravity.google.com/appeal\nError ID: 39886947-5706-4b4f-8470-102255a4e128-1\n"
+
+test("plugins#2084: the banned ending with agy's Error ID line under its link fails the turn as a no-retry 403", async () => {
+  const id = BANNED_ERROR_ID.indexOf("Error ID")
+  // whole, with blank lines around the id, cut inside the id's label, right after it, inside the id, and before its newline
+  for (const chunks of [
+    [BANNED_ERROR_ID],
+    [BANNED_ERROR_ID.replace("\nError ID", "\n\nError ID").replace(/\n$/, "\n\n")],
+    [BANNED_ERROR_ID.slice(0, id + 3), BANNED_ERROR_ID.slice(id + 3)],
+    [BANNED_ERROR_ID.slice(0, id + 10), BANNED_ERROR_ID.slice(id + 10)],
+    [BANNED_ERROR_ID.slice(0, id + 15), BANNED_ERROR_ID.slice(id + 15, id + 30), BANNED_ERROR_ID.slice(id + 30)],
+    [BANNED_ERROR_ID.slice(0, -1), BANNED_ERROR_ID.slice(-1)],
+  ]) {
+    await withKit({}, async (kit) => {
+      markerAgent(kit, chunks)
+      const response = await kit.request(baseBody({ metadata: { user_id: "banned-error-id" },
+        messages: [{ role: "user", content: "111" }] }))
+      const text = await response.text()
+      const error = sseError(text)
+      assert.equal(error.type, "permission_error")
+      assert.equal(error.status, 403)
+      assert.equal(error.noRetry, true)
+      assert.match(error.message, /disabled this account's access[\s\S]*Terms of Service[\s\S]*appeal/)
+      assert.ok(!text.includes("⚠") && !text.includes("Submit Appeal") && !text.includes("Error ID"), "no banner reaches the client")
+    })
+  }
+  await withKit({}, async (kit) => {
+    markerAgent(kit, [BANNED_ERROR_ID.trimStart()])
+    const response = await kit.request(baseBody({ metadata: { user_id: "banned-error-id-json" },
+      messages: [{ role: "user", content: "111" }], stream: false }))
+    assert.equal(response.status, 403)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    assert.equal((await response.json()).error.type, "permission_error")
+  })
+})
+
+test("plugins#2084: the model quoting the notice, its link and an Error ID, then going on, is still its reply", async () => {
+  const quoted = BANNED_ERROR_ID + "That is what agy prints when Google has disabled the account."
+  await withKit({}, async (kit) => {
+    markerAgent(kit, [quoted.slice(0, 200), quoted.slice(200)])
+    const parsed = await readSse(await kit.request(baseBody({ metadata: { user_id: "banned-error-id-quoted" },
+      messages: [{ role: "user", content: "what does a banned agy print?" }] })))
+    assert.equal(parsed.error, null)
+    assert.equal(replyText(parsed), quoted)
   })
 })
 
@@ -3155,7 +3283,11 @@ test("forked session or subagent carrying an ancestor tool_use does not hit conf
 // has an active response" seven times over.
 const SUMMARY_ASK = "Describe your most recent action in 3-5 words. Do not use tools."
 
-test("an AgentSummary beside a running worker is answered in a scope of its own", async () => {
+// plugins#2103 (joslynSmall): the ask followed by a second text part, as the
+// issue's fixture has it ("Synthetic trailing reminder"), went to the
+// worker's scope, and the sub-agent's tool result then got 503 until it was
+// done. Both shapes get the summary's scope.
+for (const [name, after] of [["", []], [", with a text part after its ask (plugins#2103)", [{ type: "text", text: "Synthetic trailing reminder" }]]]) test(`an AgentSummary beside a running worker is answered in a scope of its own${name}`, async () => {
   await withKit({}, async (kit) => {
     let release
     const gate = new Promise((resolve) => { release = resolve })
@@ -3173,7 +3305,7 @@ test("an AgentSummary beside a running worker is answered in a scope of its own"
       await agent.text(`worker got:${result?.result?.content?.[0]?.text || ""}`)
       return { stopReason: "end_turn" }
     }
-    const headers = { "x-magpie-session": "claude:worker-1545", "x-magpie-subagent": "task-1" }
+    const headers = { "x-magpie-session": `claude:worker-1545-${after.length}`, "x-magpie-subagent": "task-1" }
     const opening = baseBody({ system: "worker system", messages: [{ role: "user", content: "WORK on it" }] })
     const turn1 = await readSse(await kit.request(opening, { headers }))
     assert.equal(turn1.stopReason, "tool_use")
@@ -3182,7 +3314,7 @@ test("an AgentSummary beside a running worker is answered in a scope of its own"
     await reading
     const last = resumed.messages.at(-1)
     const summary = { ...resumed, messages: [...resumed.messages.slice(0, -1),
-      { ...last, content: [...last.content, { type: "text", text: SUMMARY_ASK }] }] }
+      { ...last, content: [...last.content, { type: "text", text: SUMMARY_ASK }, ...after] }] }
     const summaryResponse = await kit.request(summary, { headers })
     assert.equal(summaryResponse.status, 200, await summaryResponse.clone().text())
     const parsed = await readSse(summaryResponse)

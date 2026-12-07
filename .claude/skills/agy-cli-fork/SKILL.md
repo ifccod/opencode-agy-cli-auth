@@ -66,7 +66,7 @@ fork/fork.sh sync          # 默认合并上游 main；也可以指定 ref：for
   `fork/patch-e2e.mjs` 的三个 thinking 用例可以验证。上游 `test/smoke.mjs` 检查 disabled 时不出思考，所以 `fork/fork.sh test` 跑上游测试时设了 `AGY_BRIDGE_THINKING_WHEN_DISABLED=0`。
 - 模型目录不放图片模型（`Chat routing (local patch)`），挂在 2 个位置：`videoOn` 前面的 `imageModelOn()`；`provider.models` 末尾 `if (imageModelOn()) out[IMAGE_MODEL_ID] = …`。`fork/patch-e2e.mjs` 的 image model 用例验证；`fork/fork.sh test` 跑上游测试时设 `AGY_BRIDGE_IMAGE_MODEL=1`（上游 `test/images.mjs` 要它在目录里），testkit 放行了这个变量。上游以后如果再往目录里加非 Anthropic 协议的模型，同样会让带后缀的模型名走错协议，合并时留意 `npm:` 不是 `@ai-sdk/anthropic` 的条目。
 - 换进程通知的说明（`Restart notice (local patch)`），挂在 1 个位置：`bridgeAgentFiles()` 前面的常量 `RESTART_NOTICE_NOTE`，和函数末尾 `return` 之前的 `lines.push(RESTART_NOTICE_NOTE)`（上游 0.1.203 起函数按 `search` 分两种写法，这一行放在两种写法之后，两种都要带上；0.1.204 合并时就是这样接回的）。`fork/patch-e2e.mjs` 的两个 restart 用例验证。上游如果把桥的规则从 `AGENTS.md` 挪到别处（比如 `systemPrompt.append`），这句跟着挪。
-- 封号结尾带申诉链接（`Appeal line (local patch)`），挂在 2 个位置：`DISABLED_CORE` 后面的 `APPEAL_LINE`、`endsAgentError()`；`heldFrom()` 里 `AGENT_ERROR_CORES` 循环那一行改用 `endsAgentError(core, …)`（上游原来是 `!text.slice(marker + core.length).trim()`）。`fork/patch-e2e.mjs` 两个 banned 用例验证。上游如果自己认了 agy 1.5.24 的 `Submit Appeal:` 行，就删掉这个补丁、脚本标记数改回 6。
+- 封号结尾带申诉链接（`Appeal line`）0.1.229 起已退役，用上游 0.1.223 的 `noticeTail()`；合并时 `heldFrom()` 里 `AGENT_ERROR_CORES` 那一行一律用上游的。`fork/patch-e2e.mjs` 两个 banned 用例留作回归。
 - 解决原则：上游的改动全部保留，再把上面这些位置接回去。上游如果改了函数名或结构，就按新结构找等价的位置。
 - 解决完执行 `git add -A && git commit --no-edit`，再跑 `fork/fork.sh test`。
 
@@ -99,7 +99,7 @@ fork/fork.sh release
 `fork/swap-agy-cli.sh <新spec>` 在容器里以 abc 身份运行，它会：
 
 - 备份插件配置，rm 旧来源，add 新来源。add 失败时自动把旧来源装回去。
-- 检查四项：来源对不对、登录状态和换之前是否一致、补丁是否都在（按 Video、Retry attach、Parallel lanes、Thinking when disabled、Chat routing、Restart notice、Appeal line 七种标记数）、插件进程是否重启（最多等 60 秒）。
+- 检查四项：来源对不对、登录状态和换之前是否一致、补丁是否都在（按 Video、Retry attach、Parallel lanes、Thinking when disabled、Chat routing、Restart notice 六种标记数）、插件进程是否重启（最多等 60 秒）。
 - 任何一项不符就以非 0 退出。
 
 ```sh
