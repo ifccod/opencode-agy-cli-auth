@@ -51,6 +51,7 @@ export const GATEWAY_FREE_FILE = path.join(REPO_DIR, "gateway-free.mjs")
 export const DEFAULT_AGENT_FILE = path.join(REPO_DIR, "default-agent.mjs")
 export const AGENT_SUMMARY_FILE = path.join(REPO_DIR, "agent-summary.mjs")
 export const HOSTED_SEARCH_FILE = path.join(REPO_DIR, "hosted-search.mjs")
+export const HISTORY_GC_FILE = path.join(REPO_DIR, "history-gc.mjs")
 export const MESSAGES_URL = "agy://local/v1/messages"
 export const COUNT_TOKENS_URL = "agy://local/v1/messages/count_tokens"
 export const CATALOG_TTL_MS = 5 * 60 * 1000
@@ -495,8 +496,13 @@ class FakeSocket extends EventEmitter {
 
 function builtinModule(name, overrides) {
   const real = require(name)
-  const exported = overrides ? { ...real, ...overrides } : real
-  const names = [...new Set([...Object.keys(exported).filter((key) => IDENTIFIER_RE.test(key)), "default"])]
+  // the rest is read from the real module when used, so a test that swaps
+  // one of its functions (fs.renameSync) reaches the bridge with an
+  // override beside it
+  const exported = overrides
+    ? new Proxy(real, { get: (target, key) => Object.hasOwn(overrides, key) ? overrides[key] : Reflect.get(target, key) })
+    : real
+  const names = [...new Set([...Object.keys({ ...real, ...overrides }).filter((key) => IDENTIFIER_RE.test(key)), "default"])]
   return new vm.SyntheticModule(names, function init() {
     for (const key of names) this.setExport(key, key === "default" ? exported : exported[key])
   }, { identifier: `${name}?agy-testkit` })
@@ -508,6 +514,26 @@ function sourceModule(file, extraSource, url, transform) {
   return new vm.SourceTextModule(source, {
     identifier: `${pathToFileURL(file).href}?agy-testkit=${++instanceSerial}`,
     initializeImportMeta(meta) { meta.url = url },
+  })
+}
+
+// fs.promises whose access(file, X_OK) fails EACCES, as Linux's does on a
+// noexec mount, for each file kit.noexec(file) names.
+function noexecPromises(kit) {
+  const real = fs.promises
+  return new Proxy(real, {
+    get(target, property) {
+      if (property === "access") {
+        return async (file, mode) => {
+          if (mode & fs.constants.X_OK && kit.noexec?.(String(file))) {
+            throw Object.assign(new Error(`EACCES: permission denied, access '${file}'`), { code: "EACCES" })
+          }
+          return target.access(file, mode)
+        }
+      }
+      const value = Reflect.get(target, property, target)
+      return typeof value === "function" ? value.bind(target) : value
+    },
   })
 }
 
@@ -568,6 +594,7 @@ export async function createBridgeKit(options = {}) {
     turns: [],
     env: null,
     module: null,
+    noexec: options.noexec ?? null,
   }
   kit.agyPath = makeFakeAgy(tmp, "agy-a")
   kit.makeFakeAgy = (name) => makeFakeAgy(tmp, name)
@@ -717,6 +744,9 @@ export async function createBridgeKit(options = {}) {
       },
     },
     "node:os": { homedir: () => home, tmpdir: () => options.tmpdir ?? tmp },
+    // kit.noexec(file): a file on a filesystem mounted noexec, which
+    // access(X_OK) turns away (plugins#2135)
+    "node:fs": { promises: noexecPromises(kit) },
   }
   const runtime = new vm.SyntheticModule(RUNTIME_NAMES, function init() {
     this.setExport("Date", clock.Date)
@@ -782,6 +812,7 @@ export async function createBridgeKit(options = {}) {
     else if (key === "./default-agent.mjs") module = sourceModule(DEFAULT_AGENT_FILE, "", defaultAgentUrl)
     else if (key === "./agent-summary.mjs") module = sourceModule(AGENT_SUMMARY_FILE, "", agentSummaryUrl)
     else if (key === "./hosted-search.mjs") module = sourceModule(HOSTED_SEARCH_FILE, "", hostedSearchUrl)
+    else if (key === "./history-gc.mjs") module = sourceModule(HISTORY_GC_FILE, "", pathToFileURL(HISTORY_GC_FILE).href)
     else if (key === "./agy-version.mjs") {
       const file = path.join(REPO_DIR, "agy-version.mjs")
       module = sourceModule(file, "", pathToFileURL(file).href)
@@ -827,6 +858,8 @@ export async function createBridgeKit(options = {}) {
       await proc.stop().catch(() => {})
     }
     await kit.finishChildren()
+    // the sessions written down (history-gc.mjs) land before tmp goes
+    await ns.madeSessionsSettled?.()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
   return kit

@@ -65,8 +65,9 @@ test("the model quoting the high-traffic line mid-reply keeps it", async () => {
   })
 })
 
-// Appeal line (local patch): agy 1.5.24's banned-account ending, with the
-// appeal link after Google's sentence (seen on jun, 12-04).
+// agy 1.5.24's banned-account ending, with the appeal link after Google's
+// sentence (seen on jun, 12-04). Was the fork's Appeal line patch; upstream
+// 0.1.223 (#2084) has it now, kept as a regression test.
 const BANNED_1524 = "\n⚠ This service has been disabled in this account for violation of Terms of Service. " +
   "Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n"
 
